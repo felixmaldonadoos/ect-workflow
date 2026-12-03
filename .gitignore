@@ -41,3 +41,11 @@ outputs/
 *.tmp
 *.swp
 *~
+
+# Local build and test artifacts
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/

@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "simnibs-parcel-analysis"
+version = "0.2.0"
+description = "Anatomical atlas ROI, PCA, and outcome analysis for SimNIBS gPC HDF5 results"
+requires-python = ">=3.10"
+dependencies = [
+    "matplotlib",
+    "nibabel",
+    "numpy",
+    "pandas",
+    "scikit-learn",
+    "scipy",
+    "simnibs>=4.6,<5",
+]
+
+[project.optional-dependencies]
+lmm = ["statsmodels>=0.14.6,<0.15", "openpyxl>=3.1"]
+networks = ["nilearn", "openpyxl>=3.1", "seaborn"]
+test = ["pytest"]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+py-modules = ["analysis_paths", "simnibs_parcel_pca"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "cli", "runners/analysis/legacy", "tests"]
