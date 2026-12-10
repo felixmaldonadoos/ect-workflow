@@ -1,4 +1,4 @@
-# HCP parcel correlations
+# HCP parcel and cortex correlations
 
 `cli/hcp/correlations.py` tests regional field values against a clinical outcome
 using a prepared HCP clinical master. It runs ordinary two-sided Spearman and
@@ -9,6 +9,45 @@ their respective adapters.
 The HCP adapter's `all_datasets` option chooses the source rows and observation
 groups before it calls that engine. The numerical engine has no dataset or
 pooling option, and the Yeo adapters keep their existing behavior.
+
+## Extract and prepare each ROI level
+
+The extraction entrypoints are `cli/postprocessing/hcp/extract_roi_values.py`,
+`extract_roi_values.slurm`, and `submit_extract_roi_values.sh`. Extraction defaults
+to `--roi-level both` (`HCP_ROI_LEVEL=both` in the submitter). A new run under
+`results_root/hcp/hcp_YYYYMMDD` contains both `<field_name>_all.csv` for parcels
+and `<field_name>_cortex_all.csv` for cortex groups. `--roi-level parcel` or
+`--roi-level cortex` selects a single output level.
+
+```bash
+bash /projects/p32903/Alex2/ect-workflow/cli/postprocessing/hcp/submit_extract_roi_values.sh
+
+python /projects/p32903/Alex2/ect-workflow/cli/postprocessing/hcp/prep_clinical_table.py \
+  --qoi-path /path/to/magnE_mean_cortex_all.csv \
+  --clinical-path /path/to/clinical.xlsx \
+  --field-name magnE_mean
+
+python /projects/p32903/Alex2/ect-workflow/cli/hcp/correlations.py \
+  --master-path /path/to/magnE_mean_cortex_clinical_master.csv \
+  --all-datasets --skip-permutations
+```
+
+Clinical preparation writes
+`<field_name>_cortex_clinical_master.csv` for cortex inputs and retains the
+existing `<field_name>_clinical_master.csv` name for parcels. Each input file
+contains one constant `roi_level`: `parcel` or `cortex`. Preparation and
+correlations infer that level from the input; older files without it are
+treated as parcels. Mixed levels or feature identifiers inconsistent with the
+declared level raise errors.
+
+Cortex means are calculated directly from the union of member surface nodes
+using their triangle-derived area weights. They are not averages of parcel
+means. The current region list defines 22 `Cortex_ID` groups per hemisphere,
+giving 44 separate left/right features. For example, `lh.cortex_1` becomes
+`magnE_mean_lh.cortex_1` and `magnE_mean_scaled_lh.cortex_1` after preparation.
+Unscaled values are optionally normalized and then scaled during clinical
+preparation with each series' recorded `ef_sf`; the correlation command uses
+the saved values directly.
 
 ## Run
 
@@ -38,10 +77,11 @@ bash /projects/p32903/Alex2/ect-workflow/cli/postprocessing/hcp/correlations.slu
   --all-datasets --skip-permutations
 ```
 
-`--all-datasets` produces pooled results only. Omitting it produces separate
-dataset results only. Pooling changes the sample grouping; `--skip-permutations`
-independently selects whether to compute permutation inference. The launcher
-also accepts `HCP_ALL_DATASETS=true`; its default is `false`.
+`--all-datasets` produces pooled results only. The Python entrypoint defaults
+to separate datasets when the flag is omitted. The study Bash launcher defaults
+to `HCP_ALL_DATASETS=true`; use `HCP_ALL_DATASETS=false bash correlations.slurm`
+for separate datasets through that launcher. Pooling changes the sample grouping;
+`--skip-permutations` independently selects whether to compute permutation inference.
 
 The study settings are at the top of `correlations.slurm`. Environment overrides
 use `HCP_MASTER_PATH`, `HCP_FIELD_NAME`, `HCP_OUTCOME`, `HCP_VALUES`,
@@ -63,13 +103,18 @@ To submit one Slurm job instead, create the log directory before submission:
 
 ```bash
 mkdir -p /projects/p32903/Alex2/ect-workflow/cli/postprocessing/hcp/logs
-sbatch /projects/p32903/Alex2/ect-workflow/cli/postprocessing/hcp/correlations.slurm --skip-permutations
+sbatch \
+  --output=/projects/p32903/Alex2/ect-workflow/cli/postprocessing/hcp/logs/hcp_spearman_%j.out \
+  --error=/projects/p32903/Alex2/ect-workflow/cli/postprocessing/hcp/logs/hcp_spearman_%j.err \
+  /projects/p32903/Alex2/ect-workflow/cli/postprocessing/hcp/correlations.slurm --skip-permutations
 ```
 
 The batch directives set a fixed working directory; relative log paths resolve
-beneath it. Logs use
-`logs/hcp_spearman_<job_id>.out` and `.err` beside the launcher; no per-job log
-directory is required. Changing `HCP_SCRIPT_DIR` does not change those directives.
+beneath it. Resources and log filenames remain configured in `correlations.slurm`;
+their parent directories must exist before submission. Changing `HCP_SCRIPT_DIR`
+does not change those directives.
+The example overrides the script's log filenames with files directly under
+the log directory created above.
 The single job analyzes all observed configurations and selected value families.
 
 From the repository root, with the analysis environment active:
@@ -135,10 +180,26 @@ audit metadata. Ordered sample metadata retains each sample's original dataset.
 
 Raw features such as `magnE_mean_lh.V1` and scaled features such as
 `magnE_mean_scaled_lh.V1` are analyzed separately. Scaled values are used as
-recorded; the stimulation factor is not applied again. This scaling does not
-perform Yeo's GM/WM brain-mean normalization. Only the explicit `lh.???` and
+recorded; the stimulation factor is not applied again. Preparation can divide
+ROI features by a named numeric column with
+`--normalization-column magnE_mean_brain_mean`. In that case the existing raw
+columns contain `E_roi / divisor`, and scaled columns contain that quotient
+times `ef_sf`; correlation does not divide them again. The extracted `brain_mean`
+is an area-weighted mean across all cortical surface nodes, including unknown
+and unassigned nodes, saved as `magnE_mean_brain_mean` in the clinical master.
+It differs from Yeo's GM/WM volume mean and is not automatically selected as a
+correlation feature. Older extraction tables without `brain_mean` must be
+re-extracted before clinical preparation. The chosen divisor uses the final
+joined column name (including clinical `_cgi`/`_stim` suffixes when present).
+Preparation records `normalization_method=none|divide` and
+`normalization_column` in its tables and match summary; these columns and the
+brain mean remain in correlation sample audit metadata. Only the explicit `lh.???` and
 `rh.???` parcels are excluded. Original field and parcel names are preserved,
 hemispheres are annotated, and no HCP network assignments are inferred.
+Cortex inputs use the same raw/scaled separation with `cortex_N` identifiers.
+Each run contains one ROI level, recorded in result CSVs, manifests, audit
+metadata, and ordered per-feature atlas metadata. The shared numerical engine
+has no atlas-level option and is unchanged.
 
 Each test requires at least three observations and complete, real, finite,
 nonconstant predictors and outcomes. Treatment series are treated as
@@ -152,10 +213,13 @@ give 8,640 hypotheses per value family, or 17,280 with `--values both`. Ordinary
 and permutation p-values describe the same hypotheses. With `--all-datasets`,
 the same master gives 12 pooled configurations, each with 35 series from 26
 people, and 4,320 hypotheses per value family, or 8,640 with `--values both`.
+With the same cohort/configuration layout and 44 cortex features, separate
+datasets give 1,056 hypotheses per family (2,112 total); pooling gives **528 per
+family and 1,056 total**. Neither inference method creates extra hypotheses.
 
 ## Region names
 
-Future correlation runs add `roi_name` from the region-list CSV's `regionLongName`
+Parcel correlation runs add `roi_name` from the region-list CSV's `regionLongName`
 column, preserving the value exactly, for example `Polar_10p_L`. The existing
 `x`, `roi`, `roi_org`, `hemi`, and input CSV stay unchanged. The new column
 follows `roi`, or `x` when an older results table has no `roi` column.
@@ -192,7 +256,17 @@ an original `7PL` remains in `x` and `roi`, while the new atlas `region` field
 retains the source value `7Pl`. New analysis audit files include
 `feature_roi_names` in the same order as `feature_names`, plus
 `feature_atlas_metadata_json`, a scalar JSON string containing one object per
-feature in that order with `roi_name` and its retained atlas fields.
+feature in that order with `roi_level`, `roi_name`, and its retained atlas fields.
+
+For cortex runs, lookup uses `(Cortex_ID, hemisphere)`. `roi_name` combines the
+canonical cortex name and side, for example `Primary_Visual_L`. Added fields
+are `LR`, `cortex`, `Cortex_ID`, `Lobe`, `member_regions`, `member_lobes`, and
+`source_cortex_names`. The last three contain JSON lists. `Lobe` is retained
+when every member has the same value and is blank otherwise. The explicit
+ID15 source alias `Temporo-Parieto_Occipital_Junction` maps to
+`Temporo-Parieto-Occipital_Junction`; original source names remain recorded in
+`source_cortex_names`. No member parcel's name or identifier is used as the
+name of the whole cortex group.
 
 To add names to one existing run later, use the annotation wrapper:
 
@@ -209,6 +283,12 @@ correlations or change the original run. An explicit `--output-dir` must name a
 new directory outside the source run tree. The annotation wrapper accepts the
 same optional `--region-labels` or `HCP_REGION_LABELS_PATH` override and
 `SIMNIBS_PYTHON`/Conda settings as the correlation wrapper.
+The annotation command supports both parcel and cortex saved runs, inferring
+their single `roi_level`; legacy runs without that field remain parcel runs.
+For cortex results, annotation verifies that the lookup retains the saved member
+parcels before refreshing names or lobe labels. Changing cortex membership
+requires new extraction and correlations. A legacy cortex table without saved
+membership can be annotated only with its original lookup hash.
 
 ## Results and audit files
 
@@ -246,8 +326,8 @@ samples, and `r` actual resamples, the NPZ fields are:
 | `x_ranks` | Centered, L2-normalized average predictor ranks, shape `(s, f)` |
 | `y_ranks` | Centered, L2-normalized average outcome ranks, shape `(s,)` |
 | `feature_names` | Ordered original feature names |
-| `feature_roi_names` | Corresponding exact `regionLongName` values in new analysis runs; saved audits copied during annotation retain their original fields |
-| `feature_atlas_metadata_json` | Scalar JSON string containing an ordered list of per-feature objects with `roi_name` and retained source atlas columns; new analysis runs only |
+| `feature_roi_names` | Corresponding parcel or cortex display names in new analysis runs; saved audits copied during annotation retain their original fields |
+| `feature_atlas_metadata_json` | Scalar JSON string containing an ordered list of per-feature objects with `roi_level`, `roi_name`, and retained atlas/group metadata; new analysis runs only |
 | `sample_keys_json` | JSON string containing ordered sample-key records |
 | `sample_metadata_json` | JSON string containing ordered non-feature source rows, including recorded scan, mesh/m2m, and stimulation provenance |
 | `excluded_parcels_json` | JSON string recording the explicit parcel exclusions |
@@ -280,12 +360,10 @@ are retained for audit. Yeo continues to use its legacy CSV serialization.
 
 ## Validation and analysis boundary
 
-Implementation validation uses synthetic fixtures and existing regression
-tests, including independent tied-rank and exact-permutation checks. No formal
-HCP correlation analysis has been launched as part of this implementation.
-The `--all-datasets` and region-label extensions were implemented without
-executing tests, analysis, annotation of saved runs, or jobs; only static syntax
-checks were performed for those extensions.
+Regression tests cover synthetic parcel/cortex fixtures, clinical scaling and
+unmatched cohorts, dataset grouping, saved-output provenance, and independent
+tied-rank/exact-permutation checks. Execute them only when authorized by the
+active work instructions.
 The command consumes only the prepared master; it does not reconstruct clinical
 joins or reopen clinical workbooks, meshes, or m2m assets. Job submission and
 access to the project's `datasets` directory remain outside the handoff's

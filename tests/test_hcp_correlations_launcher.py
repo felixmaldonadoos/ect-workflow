@@ -11,6 +11,8 @@ import numpy as np
 import pandas as pd
 
 from test_hcp_correlations import (
+    cortex_master_fixture,
+    cortex_region_labels,
     disjoint_dataset_master_fixture,
     master_fixture,
     synthetic_hcp_region_labels,
@@ -113,6 +115,28 @@ def test_local_launcher_all_datasets_flag_selects_pooled_results(tmp_path):
         assert results["dataset_mode"].eq("pooled").all()
         assert results["n_series"].eq(8).all()
         assert results["n_people"].eq(6).all()
+
+
+def test_local_launcher_infers_cortex_master_and_keeps_default_pooled_mode(tmp_path,
+                                                                        cortex_region_labels):
+    master = tmp_path / "cortex clinical master.csv"
+    cortex_master_fixture(disjoint=True).to_csv(master, index=False)
+    output = tmp_path / "cortex output"
+
+    completed = run_launcher(
+        tmp_path, master, "--region-labels", str(cortex_region_labels),
+        "--skip-permutations", "--output-dir", str(output),
+    )
+
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    manifest = json.loads((output / "manifest.json").read_text())
+    assert manifest["roi_level"] == "cortex"
+    assert manifest["dataset_mode"] == "pooled"
+    for family in ("raw", "scaled"):
+        result = pd.read_csv(output / f"spearman_{family}.csv")
+        assert len(result) == 44
+        assert result["roi_level"].eq("cortex").all()
+        assert result["n_series"].eq(8).all()
 
 
 def test_local_launcher_propagates_input_failure_without_creating_output(tmp_path):

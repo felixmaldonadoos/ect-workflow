@@ -6,7 +6,10 @@ from collections import Counter
 import contextlib
 import importlib.util
 import io
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -80,6 +83,7 @@ def simulation(subject="subj-cat-901-001", placement="BL", value=2.0, **override
         "step": "step_0",
         "step_result": "fsavg_overlays",
         "m2m_dir": f"/models/{subject}",
+        "brain_mean": 4.0,
         "lh.V1": value,
         "rh.V1": value + 1,
     }
@@ -90,6 +94,14 @@ def simulation(subject="subj-cat-901-001", placement="BL", value=2.0, **override
     )]
     values.setdefault("full_file_path", "/simulations/" + "/".join(parts) + "/tdcs_uq_gpc_fsavg.msh")
     return values
+
+
+def cortex_simulation(subject="subj-cat-901-001", placement="BL", value=2.0, **overrides):
+    row = simulation(subject, placement, value, **overrides)
+    row["lh.cortex_1"] = row.pop("lh.V1")
+    row["rh.cortex_1"] = row.pop("rh.V1")
+    row["roi_level"] = "cortex"
+    return row
 
 
 def single_table(courses=None, stimulus=None, qoi=None, **kwargs):
@@ -114,10 +126,66 @@ class TestHcpClinicalTables(unittest.TestCase):
                 self.assertEqual(table[f"{name}_scaled_lh.V1"].iloc[0], 1000.0)
                 self.assertEqual(table[f"{name}_scaled_rh.V1"].iloc[0], 1500.0)
                 self.assertEqual(table["field_name"].tolist(), [name])
+                self.assertEqual(table["roi_level"].tolist(), ["parcel"])
                 generated = [column for column in table if column.startswith(name + "_")]
-                self.assertEqual(len(generated), 4)
+                self.assertEqual(len(generated), 5)
+                self.assertEqual(table[f"{name}_brain_mean"].tolist(), [4.0])
+                self.assertEqual(table["normalization_method"].tolist(), ["none"])
+                self.assertEqual(table["normalization_column"].tolist(), [""])
+                self.assertNotIn("query_brain_mean", table)
                 self.assertFalse(any("__" in column for column in generated))
                 self.assertFalse(any(column.startswith("EF_") for column in table))
+
+    def test_cortex_values_keep_original_field_names_and_course_specific_scaling(self):
+        courses = pd.DataFrame([course(series=2), course(series=1)])
+        stimulus = pd.DataFrame([stimulation(series=1),
+                                 stimulation(series=2, percent_charge=100)])
+        qoi = pd.DataFrame([cortex_simulation()])
+        original = qoi.copy(deep=True)
+
+        table = single_table(courses, stimulus, qoi, field_name="magnJ")
+
+        self.assertEqual(table["roi_level"].tolist(), ["cortex", "cortex"])
+        self.assertEqual(table["series_num"].tolist(), [2, 1])
+        self.assertEqual(table["magnJ_lh.cortex_1"].tolist(), [2.0, 2.0])
+        self.assertEqual(table["magnJ_rh.cortex_1"].tolist(), [3.0, 3.0])
+        self.assertEqual(table["magnJ_scaled_lh.cortex_1"].tolist(), [2000.0, 1000.0])
+        self.assertEqual(table["magnJ_scaled_rh.cortex_1"].tolist(), [3000.0, 1500.0])
+        self.assertEqual(table["full_file_path"].nunique(), 1)
+        self.assertEqual(table["modeled_subjid"].tolist(), ["subj-cat-901-001"] * 2)
+        self.assertFalse(any(column.endswith(".V1") for column in table))
+        pd.testing.assert_frame_equal(qoi, original)
+
+    def test_cortex_level_is_preserved_on_unmatched_clinical_rows(self):
+        courses = pd.DataFrame([course(), course("subj-cat-902"), course("subj-cat-903")])
+        stimulus = pd.DataFrame([stimulation(), stimulation("subj-cat-902"),
+                                 stimulation("subj-cat-903", session_num=1)])
+        qoi = pd.DataFrame([cortex_simulation(),
+                            cortex_simulation("subj-cat-902-001", step="step_9"),
+                            cortex_simulation("subj-cat-903-001", step="step_9")])
+
+        tables = build_clinical_tables(courses, stimulus, qoi)
+
+        table = next(table for key, table in tables.items()
+                     if key[CONFIGURATION_COLUMNS.index("step")] == "step_0")
+        self.assertEqual(table["roi_level"].tolist(), ["cortex"] * 3)
+        self.assertEqual(table["simulation_match_status"].tolist(),
+                         ["matched", "missing_simulation", "missing_session2"])
+        self.assertTrue(table.loc[table["person_id"].ne("subj-cat-901"),
+                                  ["magnE_mean_lh.cortex_1", "magnE_mean_scaled_lh.cortex_1"]]
+                        .isna().all(axis=None))
+
+    def test_mixed_levels_and_mismatched_identifiers_are_rejected(self):
+        invalid_tables = [
+            pd.DataFrame([simulation(roi_level="parcel"),
+                          cortex_simulation("subj-cat-902-001")]),
+            pd.DataFrame([simulation(roi_level="cortex")]),
+            pd.DataFrame([cortex_simulation(roi_level="parcel")]).assign(roi_level="parcel"),
+        ]
+        for qoi in invalid_tables:
+            with self.subTest(columns=qoi.columns.tolist()):
+                with self.assertRaisesRegex(ValueError, "level|parcel|cortex"):
+                    single_table(qoi=qoi)
 
     def test_repeated_courses_share_raw_mesh_but_use_own_stimulation_factor(self):
         courses = pd.DataFrame([course(series=2), course(series=1)], index=[40, 8])
@@ -242,13 +310,16 @@ class TestHcpClinicalTables(unittest.TestCase):
     def test_wide_roi_results_do_not_emit_performance_warnings(self):
         row = simulation()
         row.update({f"lh.region{number}": float(number) for number in range(130)})
-        with warnings.catch_warnings(record=True) as recorded:
-            warnings.simplefilter("always", pd.errors.PerformanceWarning)
-            table = single_table(qoi=pd.DataFrame([row]))
-        self.assertFalse([warning for warning in recorded
-                          if issubclass(warning.category, pd.errors.PerformanceWarning)])
-        self.assertEqual(table["magnE_mean_lh.region129"].tolist(), [129.0])
-        self.assertEqual(table["magnE_mean_scaled_lh.region129"].tolist(), [64500.0])
+        for normalization_column, divisor in ((None, 1.), ("magnE_mean_brain_mean", 4.)):
+            with self.subTest(normalization_column=normalization_column):
+                with warnings.catch_warnings(record=True) as recorded:
+                    warnings.simplefilter("always", pd.errors.PerformanceWarning)
+                    table = single_table(qoi=pd.DataFrame([row]),
+                                         normalization_column=normalization_column)
+                self.assertFalse([warning for warning in recorded
+                                  if issubclass(warning.category, pd.errors.PerformanceWarning)])
+                self.assertEqual(table["magnE_mean_lh.region129"].tolist(), [129. / divisor])
+                self.assertEqual(table["magnE_mean_scaled_lh.region129"].tolist(), [64500. / divisor])
 
     def test_missing_simulation_and_session_two_preserve_clinical_rows(self):
         courses = pd.DataFrame([
@@ -432,7 +503,8 @@ class TestHcpClinicalTables(unittest.TestCase):
         row = simulation()
         table = single_table(qoi=pd.DataFrame([row, row.copy()]))
         self.assertEqual(len(table), 1)
-        for changes in ({"lh.V1": 20}, {"dataset_root": "STU00225089_synthsr"}):
+        for changes in ({"lh.V1": 20}, {"brain_mean": 8},
+                        {"dataset_root": "STU00225089_synthsr"}):
             with self.subTest(changes=changes):
                 with self.assertRaises(ValueError):
                     single_table(qoi=pd.DataFrame([row, dict(row, **changes)]))
@@ -448,6 +520,124 @@ class TestHcpClinicalTables(unittest.TestCase):
         with self.assertRaises(ValueError):
             single_table(courses=pd.DataFrame([course(magnE_mean_lh_V1=5)]).rename(
                 columns={"magnE_mean_lh_V1": "magnE_mean_lh.V1"}))
+
+
+class TestHcpClinicalNormalization(unittest.TestCase):
+    def test_missing_brain_mean_requires_reextraction(self):
+        qoi = pd.DataFrame([simulation()]).drop(columns="brain_mean")
+        with self.assertRaisesRegex(ValueError, "brain_mean") as raised:
+            single_table(qoi=qoi)
+        self.assertIn("extract_roi_values.py", str(raised.exception))
+
+    def test_brain_mean_requires_finite_real_values_but_can_be_signed_or_zero(self):
+        for value in (np.nan, np.inf, -np.inf, "invalid", 1 + 2j):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "brain_mean"):
+                    single_table(qoi=pd.DataFrame([simulation(brain_mean=value)]))
+        for value in (0., -4., "4"):
+            with self.subTest(value=value):
+                table = single_table(qoi=pd.DataFrame([simulation(brain_mean=value)]))
+                self.assertEqual(table["magnE_mean_brain_mean"].tolist(), [float(value)])
+
+    def test_normalizes_parcels_and_cortex_before_course_specific_scaling(self):
+        for factory, roi in ((simulation, "V1"), (cortex_simulation, "cortex_1")):
+            with self.subTest(roi=roi):
+                courses = pd.DataFrame([course(series=2), course(series=1)], index=[9, 3])
+                stimulus = pd.DataFrame([stimulation(series=1),
+                                         stimulation(series=2, percent_charge=100)])
+                qoi = pd.DataFrame([factory()])
+                originals = [table.copy(deep=True) for table in (courses, stimulus, qoi)]
+                table = single_table(courses, stimulus, qoi,
+                                     normalization_column="magnE_mean_brain_mean")
+                self.assertEqual(table["series_num"].tolist(), [2, 1])
+                self.assertEqual(table[f"magnE_mean_lh.{roi}"].tolist(), [.5, .5])
+                self.assertEqual(table[f"magnE_mean_rh.{roi}"].tolist(), [.75, .75])
+                self.assertEqual(table[f"magnE_mean_scaled_lh.{roi}"].tolist(), [500., 250.])
+                self.assertEqual(table[f"magnE_mean_scaled_rh.{roi}"].tolist(), [750., 375.])
+                self.assertEqual(table["magnE_mean_brain_mean"].tolist(), [4., 4.])
+                self.assertEqual(table["ef_sf"].tolist(), [1000., 500.])
+                self.assertEqual(table["normalization_method"].tolist(), ["divide"] * 2)
+                self.assertEqual(table["normalization_column"].tolist(),
+                                 ["magnE_mean_brain_mean"] * 2)
+                self.assertNotIn("query_brain_mean", table)
+                for original, current in zip(originals, (courses, stimulus, qoi)):
+                    pd.testing.assert_frame_equal(current, original)
+
+    def test_brain_mean_and_division_follow_mesh_identity_within_each_configuration(self):
+        courses = pd.DataFrame([course("subj-cat-902"), course()])
+        stimulus = pd.DataFrame([stimulation(), stimulation("subj-cat-902")])
+        qoi = pd.DataFrame([
+            simulation(value=2, brain_mean=4),
+            simulation("subj-cat-902-001", value=10, brain_mean=2),
+            simulation("subj-cat-902-001", step="step_9", value=20, brain_mean=5),
+            simulation(step="step_9", value=9, brain_mean=3),
+        ])
+        tables = build_clinical_tables(courses, stimulus, qoi,
+                                       normalization_column="magnE_mean_brain_mean")
+        for configuration, table in tables.items():
+            step = configuration[CONFIGURATION_COLUMNS.index("step")]
+            expected = ([2., 4.], [5., .5]) if step == "step_0" else ([5., 3.], [4., 3.])
+            self.assertEqual(table["person_id"].tolist(), ["subj-cat-902", "subj-cat-901"])
+            self.assertEqual(table["magnE_mean_brain_mean"].tolist(), expected[0])
+            self.assertEqual(table["magnE_mean_lh.V1"].tolist(), expected[1])
+
+    def test_clinical_divisors_use_final_suffix_names_and_preserve_source_values(self):
+        courses = pd.DataFrame([course(divisor="4")])
+        stimulus = pd.DataFrame([stimulation(divisor=2.)])
+        for column, expected in (("divisor_cgi", .5), ("divisor_stim", 1.)):
+            with self.subTest(column=column):
+                table = single_table(courses, stimulus, normalization_column=column)
+                self.assertEqual(table["magnE_mean_lh.V1"].tolist(), [expected])
+                self.assertEqual(table["divisor_cgi"].tolist(), ["4"])
+                self.assertEqual(table["divisor_stim"].tolist(), [2.])
+                self.assertEqual(table["magnE_mean_brain_mean"].tolist(), [4.])
+
+    def test_divisor_name_must_identify_an_available_non_roi_column(self):
+        for column in ("missing", "magnE_mean_lh.V1", "magnE_mean_scaled_lh.V1"):
+            with self.subTest(column=column):
+                expected = "missing" if column == "missing" else "non-ROI"
+                with self.assertRaisesRegex(ValueError, expected):
+                    single_table(normalization_column=column)
+
+    def test_invalid_matched_divisors_identify_configuration_and_series(self):
+        for value in (None, np.nan, 0, -1, np.inf, -np.inf, "invalid", 1 + 2j):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as raised:
+                    single_table(courses=pd.DataFrame([course(divisor=value)]),
+                                 normalization_column="divisor")
+                message = str(raised.exception)
+                for detail in ("divisor", "subj-cat-901", "series_num", "step_0"):
+                    self.assertIn(detail, message)
+
+    def test_invalid_divisors_on_unmatched_rows_preserve_missing_features(self):
+        courses = pd.DataFrame([course(divisor=4.), course("subj-cat-902", divisor="invalid"),
+                                course("subj-cat-903", divisor=np.nan)])
+        stimulus = pd.DataFrame([stimulation(), stimulation("subj-cat-902", placement="RUL"),
+                                 stimulation("subj-cat-903", session_num=1)])
+        qoi = pd.DataFrame([simulation(), simulation("subj-cat-902-001"),
+                            simulation("subj-cat-903-001")])
+        table = single_table(courses, stimulus, qoi, normalization_column="divisor")
+        self.assertEqual(table["simulation_match_status"].tolist(),
+                         ["matched", "missing_simulation", "missing_session2"])
+        self.assertEqual(table["magnE_mean_lh.V1"].iloc[0], .5)
+        self.assertTrue(table.loc[table["person_id"].ne("subj-cat-901"),
+                                  ["magnE_mean_lh.V1", "magnE_mean_scaled_lh.V1",
+                                   "magnE_mean_brain_mean"]].isna().all(axis=None))
+        self.assertTrue(table["normalization_method"].eq("divide").all())
+
+    def test_normalization_and_scaling_overflow_raise(self):
+        for value, divisor, expected in ((1e308, .01, "[Nn]ormaliz"),
+                                         (1e305, .1, "[Ss]caled")):
+            with self.subTest(stage=expected):
+                with self.assertRaisesRegex(ValueError, expected):
+                    single_table(qoi=pd.DataFrame([simulation(value=value, brain_mean=divisor)]),
+                                 normalization_column="magnE_mean_brain_mean")
+
+    def test_global_and_normalization_metadata_cannot_overwrite_clinical_values(self):
+        for column in ("magnE_mean_brain_mean", "normalization_method", "normalization_column"):
+            with self.subTest(column=column):
+                with self.assertRaisesRegex(ValueError, "conflict"):
+                    single_table(courses=pd.DataFrame([course(**{column: "existing"})]))
 
 
 class TestHcpClinicalCommand(unittest.TestCase):
@@ -483,11 +673,16 @@ class TestHcpClinicalCommand(unittest.TestCase):
             courses.to_excel(workbook, sheet_name="Sheet1", index=False)
             stimulus.to_excel(workbook, sheet_name="stimulus", index=False)
 
-    def run_command(self, *, output=True, field="magnJ"):
+    def run_command(self, *, output=True, field="magnJ", normalization_column=None,
+                    region_labels=None):
         arguments = ["--qoi-path", str(self.qoi_path), "--clinical-path", str(self.clinical_path),
                      "--field-name", field]
         if output:
             arguments += ["--output-dir", str(self.output)]
+        if normalization_column is not None:
+            arguments += ["--normalization-column", normalization_column]
+        if region_labels is not None:
+            arguments += ["--region-labels", str(region_labels)]
         with contextlib.redirect_stdout(io.StringIO()):
             return self.command.main(arguments)
 
@@ -514,6 +709,9 @@ class TestHcpClinicalCommand(unittest.TestCase):
                          {"subj-cat-902"})
         self.assertIn("magnJ_lh.V1", master)
         self.assertIn("magnJ_scaled_lh.V1", master)
+        self.assertIn("magnJ_brain_mean", master)
+        self.assertTrue(master["normalization_method"].eq("none").all())
+        self.assertTrue(master["normalization_column"].isna().all())
         self.assertFalse(any("__" in column for column in master))
         summary = pd.read_csv(self.output / "match_summary.csv")
         self.assertEqual(summary["total_series"].tolist(), [2, 2, 1])
@@ -521,12 +719,119 @@ class TestHcpClinicalCommand(unittest.TestCase):
         self.assertEqual(summary["missing_simulation"].tolist(), [1, 1, 0])
         self.assertEqual(summary["matched_bl_bt_fallback"].sum(), 0)
         self.assertEqual(summary["missing_session2"].sum(), 0)
+        self.assertTrue(summary["normalization_method"].eq("none").all())
+        self.assertTrue(summary["normalization_column"].isna().all())
         self.assertEqual({self.output / relative for relative in summary["configuration_table"]}, set(paths))
         unassigned = pd.read_csv(self.output / "unassigned_clinical_series.csv")
         self.assertEqual(unassigned["person_id"].tolist(), ["subj-cat-905"])
         self.assertEqual(set(unassigned.columns), {*course(), "dataset_assignment_reason"})
         self.assertNotIn("dataset_root", unassigned)
         self.assertTrue(unassigned["dataset_assignment_reason"].fillna("").str.len().gt(0).all())
+
+    def test_roi_labels_name_individual_features_and_exclude_unknown_and_scaled(self):
+        qoi = pd.read_csv(self.qoi_path)
+        qoi["lh.???"] = -4.
+        qoi["rh.???"] = -8.
+        qoi.to_csv(self.qoi_path, index=False)
+
+        self.assertEqual(self.run_command(), 0)
+
+        labels = pd.read_csv(self.output / "roi_labels.csv", dtype=str, keep_default_na=False)
+        self.assertEqual(labels.columns[:6].tolist(),
+                         ["x", "roi_org", "roi", "hemi", "roi_level", "roi_name"])
+        self.assertEqual(labels["x"].tolist(), ["magnJ_lh.V1", "magnJ_rh.V1"])
+        self.assertEqual(labels["roi_org"].tolist(), ["lh.V1", "rh.V1"])
+        self.assertEqual(labels["roi"].tolist(), ["V1", "V1"])
+        self.assertEqual(labels["hemi"].tolist(), ["LH", "RH"])
+        self.assertEqual(labels["roi_level"].tolist(), ["parcel", "parcel"])
+        self.assertEqual(labels["roi_name"].tolist(),
+                         ["Primary_Visual_Cortex_L", "Primary_Visual_Cortex_R"])
+        self.assertEqual(labels["LR"].tolist(), ["L", "R"])
+        self.assertEqual(labels["regionID"].tolist(), ["1", "201"])
+        master = pd.read_csv(self.output / "magnJ_clinical_master.csv")
+        matched = master["simulation_match_status"].eq("matched")
+        self.assertEqual(master.loc[matched, "magnJ_lh.V1"].tolist(), [2., 5., 7.])
+        self.assertEqual(master.loc[matched, "magnJ_scaled_lh.V1"].tolist(), [1000., 2500., 3500.])
+        self.assertEqual(master.loc[matched, "magnJ_lh.???"].tolist(), [-4.] * 3)
+
+    def test_all_360_parcel_headers_have_labels_including_empty_clinical_cohorts(self):
+        atlas = pd.read_csv(REPO_ROOT / "atlases/hcp/HCP-MMP1_UniqueRegionList.csv",
+                            dtype=str, keep_default_na=False)
+        self.assertEqual(len(atlas), 360)
+        roi_ids = [f"{'lh' if side == 'L' else 'rh'}.{region}"
+                   for side, region in zip(atlas["LR"], atlas["region"])]
+        raw_columns = [f"magnJ_{roi}" for roi in roi_ids]
+        for empty in (False, True):
+            with self.subTest(empty=empty):
+                self.output = self.root / f"full parcel table {empty}"
+                source = simulation("subj-cat-999-001" if empty else "subj-cat-901-001")
+                for column in ("lh.V1", "rh.V1"):
+                    source.pop(column)
+                source.update({roi: float(index + 1) for index, roi in enumerate(roi_ids)})
+                source.update({"lh.???": 0., "rh.???": 0.})
+                pd.DataFrame([source]).to_csv(self.qoi_path, index=False)
+
+                self.assertEqual(self.run_command(normalization_column="magnJ_brain_mean"), 0)
+
+                labels = pd.read_csv(self.output / "roi_labels.csv", dtype=str, keep_default_na=False)
+                self.assertEqual(len(labels), 360)
+                self.assertEqual(labels["x"].tolist(), raw_columns)
+                self.assertEqual(labels["roi_org"].tolist(), roi_ids)
+                self.assertEqual(labels["roi_name"].tolist(), atlas["regionLongName"].tolist())
+                for column in ("Lobe", "cortex", "Cortex_ID", "regionID"):
+                    self.assertEqual(labels[column].tolist(), atlas[column].tolist())
+                master = pd.read_csv(self.output / "magnJ_clinical_master.csv")
+                self.assertEqual(master.empty, empty)
+                self.assertTrue(set(raw_columns).issubset(master.columns))
+                if not empty:
+                    np.testing.assert_allclose(master[raw_columns].iloc[0].to_numpy(float),
+                                               np.arange(1., 361.) / 4.)
+                    scaled_columns = [f"magnJ_scaled_{roi}" for roi in roi_ids]
+                    np.testing.assert_allclose(master[scaled_columns].iloc[0].to_numpy(float),
+                                               np.arange(1., 361.) / 4. * 500.)
+
+    def test_roi_label_alias_preserves_feature_identifiers(self):
+        qoi = pd.read_csv(self.qoi_path).rename(columns={"lh.V1": "lh.7PL", "rh.V1": "rh.7PL"})
+        qoi.to_csv(self.qoi_path, index=False)
+
+        self.assertEqual(self.run_command(), 0)
+
+        labels = pd.read_csv(self.output / "roi_labels.csv", dtype=str)
+        self.assertEqual(labels["x"].tolist(), ["magnJ_lh.7PL", "magnJ_rh.7PL"])
+        self.assertEqual(labels["roi_org"].tolist(), ["lh.7PL", "rh.7PL"])
+        self.assertEqual(labels["roi"].tolist(), ["7PL", "7PL"])
+        self.assertEqual(labels["region"].tolist(), ["7Pl", "7Pl"])
+        self.assertEqual(labels["roi_name"].tolist(), ["Lateral_Area_7P_L", "Lateral_Area_7P_R"])
+        master = pd.read_csv(self.output / "magnJ_clinical_master.csv")
+        self.assertIn("magnJ_lh.7PL", master)
+        self.assertNotIn("magnJ_lh.7Pl", master)
+
+    def test_roi_label_lookup_failure_creates_no_output(self):
+        qoi = pd.read_csv(self.qoi_path).rename(columns={"lh.V1": "lh.Unknown_Region"})
+        qoi.to_csv(self.qoi_path, index=False)
+        with self.assertRaisesRegex(ValueError, "No parcel ROI label lookup"):
+            self.run_command()
+        self.assertFalse(self.output.exists())
+
+    def test_region_labels_cli_overrides_environment_source(self):
+        custom = self.root / "custom atlas labels.csv"
+        pd.DataFrame({"region": ["V1", "V1"], "LR": ["L", "R"],
+                      "regionLongName": ["Custom visual left", "Custom visual right"],
+                      "Lobe": ["Custom", "Custom"]}).to_csv(custom, index=False)
+        with patch.dict(os.environ, {"HCP_REGION_LABELS_PATH": str(self.root / "missing.csv")}):
+            self.assertEqual(self.run_command(region_labels=custom), 0)
+        labels = pd.read_csv(self.output / "roi_labels.csv", dtype=str)
+        self.assertEqual(labels["roi_name"].tolist(), ["Custom visual left", "Custom visual right"])
+        self.assertEqual(labels["Lobe"].tolist(), ["Custom", "Custom"])
+
+    def test_region_labels_environment_source_is_used_without_cli_override(self):
+        custom = self.root / "environment atlas labels.csv"
+        pd.DataFrame({"region": ["V1", "V1"], "LR": ["L", "R"],
+                      "regionLongName": ["Environment left", "Environment right"]}).to_csv(custom, index=False)
+        with patch.dict(os.environ, {"HCP_REGION_LABELS_PATH": str(custom)}):
+            self.assertEqual(self.run_command(), 0)
+        labels = pd.read_csv(self.output / "roi_labels.csv", dtype=str)
+        self.assertEqual(labels["roi_name"].tolist(), ["Environment left", "Environment right"])
 
     def test_unassigned_report_is_written_when_no_series_are_unassigned(self):
         with pd.ExcelWriter(self.clinical_path, engine="openpyxl") as workbook:
@@ -545,6 +850,47 @@ class TestHcpClinicalCommand(unittest.TestCase):
         path = self.output / empty["configuration_table"].iloc[0]
         self.assertTrue(pd.read_csv(path).empty)
 
+    def test_normalized_master_configuration_tables_and_summaries_agree(self):
+        self.assertEqual(self.run_command(normalization_column="magnJ_brain_mean"), 0)
+        master = pd.read_csv(self.output / "magnJ_clinical_master.csv")
+        summary = pd.read_csv(self.output / "match_summary.csv")
+        for table in (master, summary):
+            self.assertTrue(table["normalization_method"].eq("divide").all())
+            self.assertTrue(table["normalization_column"].eq("magnJ_brain_mean").all())
+        matched = master["simulation_match_status"].eq("matched")
+        self.assertEqual(master.loc[matched, "magnJ_brain_mean"].tolist(), [4.] * 3)
+        self.assertEqual(master.loc[matched, "magnJ_lh.V1"].tolist(), [.5, 1.25, 1.75])
+        self.assertEqual(master.loc[matched, "magnJ_scaled_lh.V1"].tolist(), [250., 625., 875.])
+        grouped = pd.concat([pd.read_csv(self.output / relative)
+                             for relative in summary["configuration_table"]], ignore_index=True)
+        pd.testing.assert_frame_equal(master, grouped, check_dtype=False)
+
+    def test_empty_configuration_summary_records_requested_normalization(self):
+        pd.DataFrame([cortex_simulation("subj-cat-999-001")]).to_csv(self.qoi_path, index=False)
+        self.assertEqual(self.run_command(field="magnE_mean",
+                                         normalization_column="magnE_mean_brain_mean"), 0)
+        master = pd.read_csv(self.output / "magnE_mean_cortex_clinical_master.csv")
+        self.assertTrue(master.empty)
+        self.assertIn("magnE_mean_brain_mean", master)
+        self.assertIn("normalization_method", master)
+        self.assertIn("normalization_column", master)
+        summary = pd.read_csv(self.output / "match_summary.csv")
+        self.assertEqual(summary["total_series"].tolist(), [0])
+        self.assertEqual(summary["normalization_method"].tolist(), ["divide"])
+        self.assertEqual(summary["normalization_column"].tolist(), ["magnE_mean_brain_mean"])
+
+    def test_missing_brain_mean_and_bad_divisors_fail_before_output_creation(self):
+        original = pd.read_csv(self.qoi_path)
+        cases = [(original.drop(columns="brain_mean"), None, "brain_mean"),
+                 (original.assign(brain_mean=0.), "magnJ_brain_mean", "magnJ_brain_mean"),
+                 (original, "missing_column", "missing_column")]
+        for qoi, normalization_column, expected in cases:
+            with self.subTest(normalization_column=normalization_column):
+                qoi.to_csv(self.qoi_path, index=False)
+                with self.assertRaisesRegex(ValueError, expected):
+                    self.run_command(normalization_column=normalization_column)
+                self.assertFalse(self.output.exists())
+
     def test_existing_output_is_not_overwritten(self):
         self.assertEqual(self.run_command(), 0)
         master = self.output / "magnJ_clinical_master.csv"
@@ -556,6 +902,47 @@ class TestHcpClinicalCommand(unittest.TestCase):
         else:
             self.assertNotEqual(result, 0)
         self.assertEqual(master.read_bytes(), original)
+
+    def test_cortex_command_uses_distinct_master_filename_and_level_metadata(self):
+        qoi = pd.read_csv(self.qoi_path).rename(columns={"lh.V1": "lh.cortex_1",
+                                                       "rh.V1": "rh.cortex_1"})
+        qoi["roi_level"] = "cortex"
+        qoi.to_csv(self.qoi_path, index=False)
+
+        self.assertEqual(self.run_command(field="magnE_mean"), 0)
+
+        master = pd.read_csv(self.output / "magnE_mean_cortex_clinical_master.csv")
+        self.assertTrue(master["roi_level"].eq("cortex").all())
+        self.assertIn("magnE_mean_lh.cortex_1", master)
+        self.assertIn("magnE_mean_scaled_lh.cortex_1", master)
+        self.assertFalse((self.output / "magnE_mean_clinical_master.csv").exists())
+        summary = pd.read_csv(self.output / "match_summary.csv")
+        self.assertTrue(summary["roi_level"].eq("cortex").all())
+        for relative in summary["configuration_table"]:
+            self.assertTrue(pd.read_csv(self.output / relative)["roi_level"].eq("cortex").all())
+        labels = pd.read_csv(self.output / "roi_labels.csv", dtype=str)
+        self.assertEqual(labels["x"].tolist(), ["magnE_mean_lh.cortex_1", "magnE_mean_rh.cortex_1"])
+        self.assertEqual(labels["roi_org"].tolist(), ["lh.cortex_1", "rh.cortex_1"])
+        self.assertEqual(labels["roi_level"].tolist(), ["cortex", "cortex"])
+        self.assertEqual(labels["roi_name"].tolist(), ["Primary_Visual_L", "Primary_Visual_R"])
+        self.assertIn("member_regions", labels)
+
+    def test_all_empty_cortex_cohort_keeps_cortex_master_name_and_headers(self):
+        pd.DataFrame([cortex_simulation("subj-cat-999-001")]).to_csv(self.qoi_path, index=False)
+
+        self.assertEqual(self.run_command(field="magnE_mean"), 0)
+
+        master = pd.read_csv(self.output / "magnE_mean_cortex_clinical_master.csv")
+        self.assertTrue(master.empty)
+        self.assertIn("roi_level", master)
+        self.assertIn("magnE_mean_lh.cortex_1", master)
+        self.assertFalse((self.output / "magnE_mean_clinical_master.csv").exists())
+        summary = pd.read_csv(self.output / "match_summary.csv")
+        self.assertTrue(summary["roi_level"].eq("cortex").all())
+        self.assertTrue(summary["total_series"].eq(0).all())
+        labels = pd.read_csv(self.output / "roi_labels.csv", dtype=str)
+        self.assertEqual(labels["x"].tolist(), ["magnE_mean_lh.cortex_1", "magnE_mean_rh.cortex_1"])
+        self.assertEqual(labels["roi_level"].tolist(), ["cortex", "cortex"])
 
     def test_matching_exception_propagates_unchanged_without_creating_output(self):
         error = ValueError("Synthetic matching failure must reach the caller")
@@ -572,6 +959,38 @@ class TestHcpClinicalCommand(unittest.TestCase):
         self.assertEqual(len(directories), 2)
         for directory in directories:
             self.assertTrue((directory / "magnJ_clinical_master.csv").is_file())
+
+
+def test_clinical_bash_forwards_explicit_paths_from_another_directory(tmp_path):
+    capture = tmp_path / "arguments.txt"
+    interpreter = tmp_path / "stub interpreter"
+    interpreter.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$HCP_TEST_CAPTURE"\n')
+    interpreter.chmod(0o755)
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("HCP_")}
+    environment.update(SIMNIBS_PYTHON=str(interpreter), HCP_TEST_CAPTURE=str(capture),
+                       HCP_QOI_PATH=str(tmp_path / "default qoi.csv"),
+                       HCP_CLINICAL_PATH=str(tmp_path / "default clinical.xlsx"),
+                       HCP_NORMALIZATION_COLUMN="clinical divisor",
+                       HCP_SUBJECT_SCAN_MAP="")
+    qoi = str(tmp_path / "explicit input directory/cortex values.csv")
+    clinical = str(tmp_path / "explicit clinical directory/course data.xlsx")
+    arguments = ["--qoi-path", qoi, "--clinical-path", clinical, "--field-name", "magnJ",
+                 "--normalization-column", "magnJ_brain_mean"]
+
+    completed = subprocess.run(
+        ["bash", str(SCRIPT.with_suffix(".sh")), *arguments], cwd=tmp_path,
+        env=environment, capture_output=True, text=True, timeout=60,
+    )
+
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    forwarded = capture.read_text().splitlines()
+    runner_index = next(index for index, value in enumerate(forwarded)
+                        if value.endswith("prep_clinical_table.py"))
+    assert Path(forwarded[runner_index]).is_absolute()
+    assert Path(forwarded[runner_index]).resolve() == SCRIPT.resolve()
+    assert forwarded[-len(arguments):] == arguments
+    defaults = forwarded[runner_index + 1:-len(arguments)]
+    assert defaults[defaults.index("--normalization-column") + 1] == "clinical divisor"
 
 
 if __name__ == "__main__":

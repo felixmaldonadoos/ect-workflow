@@ -1,7 +1,7 @@
 """Configuration-specific HCP Spearman analyses of a prepared clinical master.
 
-Only the supplied CSV is read. Recorded scan, stimulation, mesh and m2m
-identifiers are retained as provenance; their referenced files are never opened.
+Only the supplied master and atlas-label CSVs are read. Recorded scan,
+stimulation, mesh and m2m identifiers remain provenance; their files are never opened.
 Treatment series are independent samples, with no repeated-person adjustment.
 """
 
@@ -26,6 +26,8 @@ import scipy
 
 from .correlations import CorrelationResult, correlate_predictors
 from .hcp_labels import HCPRegionLabels, annotate_hcp_regions, load_hcp_region_labels
+from .hcp_rois import resolve_roi_level, validate_roi_identifiers
+from .roi_statistics import resolve_roi_statistic
 
 
 CONFIGURATION_COLUMNS = (
@@ -76,6 +78,7 @@ def _families(values: str) -> tuple[str, ...]:
 
 def _select_features(master, field_name, families):
     """Use exact hemisphere prefixes so raw and scaled features cannot mix."""
+    roi_level = resolve_roi_level(master)
     selections = {}
     for family in families:
         prefix = f"{field_name}_" + ("scaled_" if family == "scaled" else "")
@@ -88,6 +91,7 @@ def _select_features(master, field_name, families):
                 continue
             if not label[3:]:
                 raise ValueError(f"Invalid parcel identifier in feature {column!r}.")
+            validate_roi_identifiers([label], roi_level)
             if label not in EXCLUDED_PARCELS:
                 features[label] = column
         if not features:
@@ -115,6 +119,20 @@ def _prepare_master(master, field_name, outcome, values, *, all_datasets=False):
     selected = master.loc[master["field_name"].eq(field_name)].copy()
     if selected.empty:
         raise ValueError(f"No master rows for field_name={field_name!r}.")
+    # One legacy HCP/LMM input is one summary method. Validate this before
+    # repeated methods can look like duplicate clinical courses.
+    selected["roi_statistic"] = resolve_roi_statistic(selected)
+    roi_level = resolve_roi_level(selected)
+    selected["roi_level"] = roi_level
+    # One input contains one spatial level, even when only one value family
+    # is requested. A hidden scaled/raw family must not mix cortex and parcels.
+    for column in selected.columns:
+        for prefix in (f"{field_name}_scaled_", f"{field_name}_"):
+            if isinstance(column, str) and column.startswith(prefix):
+                label = column[len(prefix):]
+                if label.startswith(("lh.", "rh.")):
+                    validate_roi_identifiers([label], roi_level)
+                    break
     identity = [*CONFIGURATION_COLUMNS, *SERIES_COLUMNS]
     if selected[identity].isna().any().any():
         raise ValueError("Missing series or configuration identifiers.")
@@ -156,6 +174,7 @@ def _groups(selected, *, all_datasets=False):
             column: ("all_datasets" if column == "dataset_root" and all_datasets else values[column])
             for column in CONFIGURATION_COLUMNS
         }
+        configuration_values["roi_statistic"] = resolve_roi_statistic(group)
         # Preserve source dataset_root values in group for sample provenance.
         yield configuration_values, group
 
@@ -195,6 +214,7 @@ def _dataset_provenance(group, *, all_datasets):
             "n_series": len(series), "n_people": int(series["person_id"].nunique()),
         }
     return {
+        "roi_statistic": resolve_roi_statistic(group),
         "dataset_mode": "pooled" if all_datasets else "separate",
         "source_dataset_roots": sorted(counts),
         "source_dataset_counts": counts,
@@ -248,12 +268,14 @@ def _group_inputs(group, configuration, selections, outcome):
     return indexed
 
 
-def _prepare_region_labels(selections, region_labels_path):
-    labels = load_hcp_region_labels(region_labels_path)
+def _prepare_region_labels(selections, region_labels_path, roi_level="parcel"):
+    labels = load_hcp_region_labels(region_labels_path, roi_level=roi_level)
     # Validate selected feature identifiers before any numerical calculation or
     # output creation. This contains no observation rows or predictor values.
     for features in selections.values():
-        annotate_hcp_regions(pd.DataFrame({"x": list(features.values())}), labels)
+        annotate_hcp_regions(pd.DataFrame({
+            "x": list(features.values()), "roi_level": roi_level,
+        }), labels)
     return labels
 
 
@@ -277,11 +299,12 @@ def _analyze_groups(selected, selections, *, outcome, n_permutations, seed, batc
             for column, value in configuration.items():
                 result[column] = value
             result["value_type"] = family
+            result["roi_level"] = region_labels.roi_level
             result["roi_org"] = result["x"].map(labels)
             result["roi"] = result["roi_org"].str[3:]
             result["hemi"] = result["roi_org"].str[:2].str.upper()
             result = annotate_hcp_regions(result, region_labels)
-            result["metric"] = "mean"
+            result["metric"] = configuration["roi_statistic"]
             result["n_series"] = len(indexed)
             result["n_people"] = indexed.index.get_level_values("person_id").nunique()
             result["dataset_mode"] = dataset_metadata["dataset_mode"]
@@ -308,18 +331,21 @@ def iter_hcp_correlations(
 ) -> Iterator[HCPResult]:
     """Yield results per configuration/family, separating datasets by default.
 
-    The parcel count is discovered from the master (360 in the validated HCP
-    master). Only the two explicitly named unknown parcels are excluded.
+    The ROI count and level are discovered from the master. Missing roi_level
+    means legacy parcel input; parcel/cortex levels cannot be mixed. Only the
+    two explicitly named unknown parcels are excluded from parcel inputs.
     Set skip_permutations=True for ordinary Spearman tests without resampling.
     With all_datasets=True, pool source datasets before calculating ranks while
     retaining every other configuration dimension. Overlapping series and
     configurations missing any source dataset raise errors.
-    Region names are loaded once from region_labels_path, or the configured
-    HCP region list, and added as roi_name without changing feature identifiers.
+    Labels are loaded once from region_labels_path, or the configured HCP region
+    list. Cortex labels are grouped by Cortex_ID and hemisphere. Identifiers
+    remain unchanged and display names are added as roi_name.
     """
     selected, selections = _prepare_master(master, field_name, outcome, values,
                                            all_datasets=all_datasets)
-    region_labels = _prepare_region_labels(selections, region_labels_path)
+    region_labels = _prepare_region_labels(selections, region_labels_path,
+                                           resolve_roi_level(selected))
     yield from _analyze_groups(selected, selections, outcome=outcome,
                               n_permutations=n_permutations, seed=seed, batch_size=batch_size,
                               region_labels=region_labels,
@@ -398,7 +424,8 @@ def run_hcp_correlations(
     master = pd.read_csv(io.BytesIO(contents), dtype={"person_id": str})
     selected, selections = _prepare_master(master, field_name, outcome, values,
                                            all_datasets=all_datasets)
-    region_labels = _prepare_region_labels(selections, region_labels_path)
+    roi_level = resolve_roi_level(selected)
+    region_labels = _prepare_region_labels(selections, region_labels_path, roi_level)
     cohort_summaries = []
     for configuration, group in _groups(selected, all_datasets=all_datasets):
         indexed = _group_inputs(group, configuration, selections, outcome)
@@ -416,8 +443,13 @@ def run_hcp_correlations(
     dataset_metadata = _dataset_provenance(selected, all_datasets=all_datasets)
     _print_cohort_summary(cohort_summaries, dataset_metadata, values=values,
                          skip_permutations=skip_permutations)
+    print(f"ROI level: {roi_level}; ROIs per value family: "
+          + _json({family: len(features) for family, features in selections.items()}),
+          flush=True)
+    label_description = ("regionLongName copied exactly" if roi_level == "parcel"
+                         else "Cortex_ID groups; hemisphere-specific cortex names")
     print(f"ROI labels: {region_labels.provenance['source_path']} "
-          "(regionLongName copied exactly; aliases="
+          f"({label_description}; aliases="
           + _json(region_labels.provenance["aliases"]) + ").", flush=True)
     print("Retained atlas columns: " + ", ".join(region_labels.metadata_columns) + ".",
           flush=True)
@@ -428,7 +460,8 @@ def run_hcp_correlations(
     significant_directory.mkdir()
     (significant_directory / "audit").mkdir()
     source_hash = sha256(contents).hexdigest()
-    settings = dict(field_name=field_name, outcome=outcome, values=values,
+    settings = dict(field_name=field_name, outcome=outcome, values=values, roi_level=roi_level,
+                    roi_statistic=resolve_roi_statistic(selected),
                     n_permutations=int(n_permutations), seed=int(seed), batch_size=int(batch_size),
                     skip_permutations=skip_permutations, all_datasets=bool(all_datasets))
     provenance = {"source_master_path": str(source), "source_master_sha256": source_hash}
@@ -455,6 +488,7 @@ def run_hcp_correlations(
             permutation_feature_index=np.arange(len(audit.results)),
         )
         audit_metadata = {"configuration": config, "value_type": group_result.value_type,
+                          "roi_level": roi_level,
                           **provenance, **group_metadata, "settings": settings,
                           "region_labels": region_labels.provenance,
                           "result_metadata": audit.results.to_dict(orient="records")}
@@ -466,7 +500,7 @@ def run_hcp_correlations(
                 feature_names=np.asarray(audit.results["x"].tolist(), dtype=str),
                 feature_roi_names=np.asarray(results["roi_name"].tolist(), dtype=str),
                 feature_atlas_metadata_json=np.asarray(
-                    results[["roi_name", *region_labels.metadata_columns]].to_json(orient="records")
+                    results[["roi_level", "roi_name", *region_labels.metadata_columns]].to_json(orient="records")
                 ),
                 sample_keys_json=np.asarray(audit.sample_keys.to_frame(index=False).to_json(orient="records")),
                 sample_metadata_json=np.asarray(group_result.sample_metadata.to_json(orient="records", date_format="iso")),
@@ -488,7 +522,7 @@ def run_hcp_correlations(
         # Keep complete audit arrays and original feature indices. The same
         # relative audit paths then resolve inside either output directory.
         shutil.copy2(destination / relative_path, significant_directory / relative_path)
-        summary = {"configuration": config, "value_type": family,
+        summary = {"configuration": config, "value_type": family, "roi_level": roi_level,
                    **group_metadata,
                    "n_series": int(results["n_series"].iloc[0]),
                    "n_people": int(results["n_people"].iloc[0]),
@@ -502,7 +536,7 @@ def run_hcp_correlations(
         "schema_version": 1, "status": "complete",
         "created_at": datetime.now(ZoneInfo("America/Chicago")).isoformat(),
         **provenance, "settings": settings, "excluded_parcels": list(EXCLUDED_PARCELS),
-        **dataset_metadata,
+        **dataset_metadata, "roi_level": roi_level,
         "region_labels": region_labels.provenance,
         "n_configurations": len(configuration_numbers),
         "n_hypotheses": sum(outputs.values()),
@@ -516,8 +550,8 @@ def run_hcp_correlations(
         "sidecar_schema": {"null_distributions": "features x resamples",
                            "x_ranks": "samples x features", "y_ranks": "samples",
                            "feature_names": "original feature names indexed by CSV permutation_feature_index",
-                           "feature_roi_names": "regionLongName labels in the same order as feature_names",
-                           "feature_atlas_metadata_json": "ordered roi_name and retained atlas-column records (scalar JSON)",
+                           "feature_roi_names": "ROI display names in the same order as feature_names",
+                           "feature_atlas_metadata_json": "ordered roi_level, roi_name and atlas/group metadata records (scalar JSON)",
                            "sample_keys_json": "ordered sample key records (scalar JSON)",
                            "sample_metadata_json": "ordered source metadata records (scalar JSON)",
                            "audit_metadata_json": "configuration, settings and scalar result audit (scalar JSON)"},

@@ -1,0 +1,196 @@
+# Review saved Spearman and LMM analyses
+
+`cli/postprocessing/report.py` builds a self-contained HTML report and
+consolidated CSVs from existing analysis outputs. It reads final aggregate
+tables and saved manifests. It does not fit models, run correlations, load
+clinical masters, or change computation scripts.
+
+## Generate a report
+
+Use Python 3.10 or newer, then supply either or both analysis run directories.
+The reporting script uses only the Python standard library:
+
+```bash
+python3 /projects/p32903/Alex2/ect-workflow/cli/postprocessing/report.py \
+  --spearman-run /projects/p32903/Alex2/results/analysis/spearman_cgi_change_qoi/spearman_20261208_140516_5580307 \
+  --lmm-run /projects/p32903/Alex2/results/analysis/lmm_cgi_change_qoi/lmm_20261208_145425_5586176 \
+  --output-dir /projects/p32903/Alex2/results/analysis/reports/cgi_change_review
+```
+
+Open the resulting `index.html` in a browser. The report works offline and
+requires no server or downloaded JavaScript libraries. The command can run
+from any working directory.
+
+The output directory must be new. An existing directory is rejected rather
+than overwritten. If `--output-dir` is omitted for a timestamped batch run,
+the command selects a fresh `reports/report_<timestamp>/` directory under
+the shared analysis root. For a standalone analysis directory, it places
+`reports/report_<timestamp>/` under that directory's parent. The command
+prints the selected location. Timestamps use `America/Chicago`.
+
+| Option | Meaning |
+| --- | --- |
+| `--spearman-run` | Batch root containing per-master Spearman results, or one analysis directory |
+| `--lmm-run` | Batch root containing `lmm/<analysis>/`, or one analysis directory |
+| `--output-dir` | New destination directory; optional |
+| `--alpha` | Significance cutoff, default `0.05` |
+| `--fdr-method` | `none` by default; optionally `bh` or `by` |
+| `--title` | Report title, default `Analysis review` |
+| `--pdf` | Also write a static `report.pdf`; requires Matplotlib |
+| `--pdf-terms` | Regression terms in the PDF, default `E E:ef_sf` |
+
+At least one input run is required. Supplying only one analysis type produces
+a report for that type.
+
+## Generate HTML and PDF together
+
+The existing `simnibs_env` environment includes Matplotlib. Activate it and add
+`--pdf` to the same command:
+
+```bash
+conda activate simnibs_env
+
+python /projects/p32903/Alex2/ect-workflow/cli/postprocessing/report.py \
+  --spearman-run /projects/p32903/Alex2/results/analysis/spearman_cgi_change_qoi/spearman_20261208_140516_5580307 \
+  --lmm-run /projects/p32903/Alex2/results/analysis/lmm_cgi_change_qoi/lmm_20261208_145425_5586176 \
+  --pdf
+```
+
+The fresh output directory contains both `index.html` and `report.pdf`, along
+with the full CSV exports. The HTML includes a link to the PDF. No browser,
+display, or additional model fitting is required. HTML/CSV generation without
+`--pdf` continues to use only the Python standard library.
+
+The PDF is a static companion report. It contains the run inventory, validity
+diagnostics, every Spearman result meeting the ordinary p-value cutoff,
+significant regression coefficients for the selected terms, full ROI matrices
+including nonsignificant and failed results, and provenance. Tables and
+matrices paginate rather than truncate. All exact results and other regression
+terms remain in the CSV/HTML outputs.
+
+By default, PDF regression sections focus on `E` and `E:ef_sf`. For other saved
+formulas, supply exact coefficient names, for example
+`--pdf-terms E age`. The generation-time `--alpha` sets the PDF significance
+cutoff; subsequent HTML filter changes do not change the already generated
+PDF. PDF significance selection uses ordinary p-values even when optional
+FDR-adjusted values are also available.
+
+Printing the interactive HTML directly prints the active view and its current
+table page. Use `--pdf` for a report covering all saved configurations.
+
+## Review workflow
+
+Start with **Overview** to check completed analyses, sample counts, valid and
+failed fits, and significance counts relative to the number of tests. Source
+master hashes are compared between matching analysis entries. A mismatch is
+reported prominently; the analyses remain available as separate results.
+
+The HTML **Run inventory** table and its summary counts update with the active
+filters. Regression sex treatment and coefficient controls apply to regression
+rows; raw/scaled and permutation controls apply to Spearman rows. Changing the
+cutoff updates significance counts immediately. Enable **Show significant
+results only** to restrict the inventory to qualifying results and omit empty
+groups. **Export filtered inventory CSV** exports exactly that selection.
+
+Saved CSV/PDF exports and whole-run diagnostic notes continue to describe the
+complete generated report. The **Provenance** view disables filters because
+its source records describe the full input runs. ROI detail dialogs explicitly
+show all saved configurations for the selected ROI.
+
+Use the **Spearman** and **Regression** tables to filter atlas, ROI summary
+method, simulation model, step, threshold, and ROI. Tables are paginated so
+all results remain accessible. Normalization methods and divisor columns
+remain distinct configuration values. Relevant dimensions remain separate:
+
+- Spearman has a raw/scaled selector and shows ordinary and permutation
+  p-values separately.
+- Regression has a sex-model selector and a coefficient-term selector.
+  `E` and `E:ef_sf` are distinct terms.
+- Simulation model, such as `skin_single`, is distinct from the treatment of
+  sex in the regression model.
+- The LMM workflow uses unscaled ROI values and the `E:ef_sf` interaction;
+  it does not create a second scaled feature family.
+
+Use the **ROI matrix** to compare configurations within one atlas. Rows
+identify ROIs and columns identify configurations. Effect direction and
+magnitude, significance, missing values, and failed fits should be read
+together. Select a cell to inspect that ROI/configuration's saved details.
+Spearman correlation and regression coefficients use separate effect scales.
+
+The **Provenance** view identifies source runs, tables, and master hashes.
+Filtered tables can be downloaded as CSVs; full consolidated tables remain
+available beside the report.
+
+## Fit validity and model interpretation
+
+The report retains every row from `fit_status.csv`, including failed fits
+whose `converged` field is true. Coefficients are joined onto that full fit
+inventory so a missing coefficient does not make an attempted ROI fit
+disappear. Convergence alone does not establish valid coefficient inference.
+
+Coefficient inference, AIC eligibility, and provisional AIC status are
+separate fields. A fit can have unavailable coefficient inference and still
+have an eligible, provisional likelihood comparison. Null-model rows remain
+in the AIC export but are excluded from ROI-result counts. Negative
+`delta_aic_vs_null` values favor the full model over its saved null model;
+this quantity is candidate AIC minus null AIC.
+
+For the existing presets, the fixed-sex variant uses OLS with sex as a fixed
+covariate. The random-sex variant uses a sex random intercept. These labels
+do not imply a patient random effect; inspect the saved formula and
+`patient_random_effect` metadata for each run.
+
+When `E:ef_sf` is present and neither variable is centered, the `E`
+coefficient is the E slope at `ef_sf = 0`. At scale factor `s`, the conditional
+slope is `beta_E + s * beta_E:ef_sf`. The report does not construct confidence
+intervals for that derived slope from individual coefficient intervals;
+those calculations require the coefficient covariance. An unadjusted
+Spearman correlation and a covariate-adjusted regression coefficient answer
+different questions.
+
+## Significance and optional multiple-testing adjustment
+
+Ordinary `p_value <= alpha` is the default significance criterion. Permutation
+p-values are displayed and counted separately. No p-values are recomputed.
+
+With `--fdr-method bh` or `--fdr-method by`, the report also calculates adjusted
+p-values from complete families of available valid tests:
+
+- Spearman: one family per outcome and source field, across all included
+  masters, configurations, and value families. Ordinary and permutation
+  p-values are adjusted separately.
+- Regression: one family per outcome, source field, and coefficient term,
+  across all included masters, configurations, and sex-model variants with
+  valid coefficient inference.
+
+Families are fixed when the report is generated. Browser filters do not
+recalculate adjusted p-values or narrow their correction scope. Missing or
+invalid p-values remain unavailable and are not imputed. The manifest records
+the selected procedure and scope. `bh` is Benjamini-Hochberg; `by` is the more
+conservative Benjamini-Yekutieli procedure, which allows arbitrary dependence.
+
+ROI stability summaries describe the number of valid configurations, effect
+directions and ranges, and significance counts. Related simulation settings
+are sensitivity analyses, not independent replications. Counts alone should
+not rank atlases with different numbers of ROIs, and ROI identities are not
+automatically matched across atlases.
+
+## Saved files
+
+| File | Contents |
+| --- | --- |
+| `index.html` | Offline report with filters, tables, matrix, quality indicators, and provenance |
+| `spearman.csv` | Consolidated correlation results, including nonsignificant rows |
+| `lmm_fits.csv` | Complete fit inventory with validity diagnostics and available AIC comparison fields |
+| `lmm_coefficients.csv` | Consolidated coefficient rows, retaining terms and confidence intervals |
+| `lmm_aic.csv` | Consolidated AIC comparisons, including null rows and eligibility flags |
+| `overview.csv` | Counts by analysis type, master, and applicable sex-model variant |
+| `roi_stability.csv` | Descriptive ROI sensitivity summaries across configurations |
+| `provenance.csv` | Source analyses and master provenance |
+| `manifest.json` | Settings, counts, warnings, and source/output hashes |
+| `report.pdf` | Optional static report, generated with `--pdf` |
+
+Only final aggregate files are ingested. Spearman's `spearman_raw.csv` and
+`spearman_scaled.csv` duplicate rows already present in `spearman.csv` and are
+not loaded again. LMM's intermediate `fits/` tables are likewise excluded.
+Duplicate result keys are rejected rather than silently counted twice.

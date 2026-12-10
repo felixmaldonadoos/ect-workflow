@@ -179,7 +179,10 @@ def extract_region_stats(df,
     path_column="full_file_path",
     *,
     mode_decimals=None,
-    debug_dir=None,):
+    debug_dir=None,
+    roi_methods=None,
+    trim_percent=5,
+    percentile=95,):
     """Return {statistic: DataFrame}, preserving df's index and row order.
 
     Column names use one underscore between statistic and ROI:
@@ -195,6 +198,8 @@ def extract_region_stats(df,
     mode_decimals affects only the mode calculation.
     debug_dir enables per-source raw-input/sampled-field PNGs and a manifest.
     Debug rendering failures abort extraction; statistics are unchanged.
+    roi_methods optionally adds configurable trimmed means and percentiles in
+    the same sampling pass. Omission preserves the historical result keys.
     """
     debug_dir = validate_output_path(debug_dir) if debug_dir is not None else None
     atlas, names = load_label_atlas(atlas_path, lut_path)
@@ -205,6 +210,15 @@ def extract_region_stats(df,
         "95th_percentile", "99th_percentile", "n_voxels",
         "n_voxels_atlas", "coverage_fraction",
     )
+    extra_specs = []
+    if roi_methods is not None:
+        from simnibs_parcel_analysis.roi_statistics import (
+            compute_roi_statistic, resolve_roi_statistics,
+        )
+        extra_specs = [spec for spec in resolve_roi_statistics(
+            roi_methods, trim_percent=trim_percent, percentile=percentile,
+        ) if spec["method"] != "mean"]
+        statistics += tuple(spec["roi_statistic"] for spec in extra_specs)
 
     shape = (len(df), len(names))
     arrays = {s: np.full(shape, np.nan) for s in statistics}
@@ -301,6 +315,14 @@ def extract_region_stats(df,
         summary["mode"] = mode_values.groupby(supported_ids).agg(
             lambda v: float(mode(v, axis=None, keepdims=False).mode)
         )
+
+        for spec in extra_specs:
+            summary[spec["roi_statistic"]] = grouped.agg(
+                lambda samples: compute_roi_statistic(
+                    samples.to_numpy(), method=spec["method"],
+                    trim_percent=trim_percent, percentile=percentile,
+                )
+            )
 
         summary = summary.reindex(names.index)
         summary["n_voxels"] = (

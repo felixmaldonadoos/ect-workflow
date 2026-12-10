@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Add HCP region names to a new copy of a saved correlation run."""
+"""Label a new copy of a saved HCP parcel or cortex correlation run."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
         "--run-dir", type=Path, required=True,
-        help="Existing completed HCP correlation run to copy and label.",
+        help="Completed HCP run to copy and label; roi_level is read from its manifest.",
     )
     parser.add_argument(
         "--region-labels", type=Path,

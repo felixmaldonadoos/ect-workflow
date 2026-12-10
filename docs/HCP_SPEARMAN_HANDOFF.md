@@ -10,9 +10,53 @@ functions across analyses; keep atlas-specific input adaptation, annotations,
 and launchers separate.
 
 Implemented: the shared numerical engine, Yeo compatibility wrappers, and HCP
-entrypoint are described in [HCP parcel correlations](HCP_CORRELATIONS_README.md).
+entrypoint are described in [HCP parcel and cortex correlations](HCP_CORRELATIONS_README.md).
 Validation uses synthetic fixtures and regression tests. Formal HCP correlation
 analysis has not been run as part of this work.
+
+## Parcel and cortex levels
+
+The extraction files are now `cli/postprocessing/hcp/extract_roi_values.py`,
+`extract_roi_values.slurm`, and `submit_extract_roi_values.sh`.
+`--roi-level parcel|cortex|both` defaults to `both`; the submitter uses
+`HCP_ROI_LEVEL` with the same default. New run directories live under
+`results_root/hcp/hcp_YYYYMMDD` and contain `<field_name>_all.csv` for parcels
+and `<field_name>_cortex_all.csv` for cortex groups. Both preserve the query
+metadata and have a constant `roi_level` column.
+
+Cortex means use the union of member surface nodes with triangle-derived
+node-area weights, calculated directly from field values. Do not average
+parcel means to obtain a cortex mean. Group by `Cortex_ID`, keeping left and
+right hemispheres separate. The current source defines 22 groups per side,
+or 44 features. Cortex features use `lh.cortex_1`/`rh.cortex_1`; clinical
+preparation preserves the physical field name in
+`magnE_mean_lh.cortex_1` and `magnE_mean_scaled_lh.cortex_1`.
+
+Preparation and correlations infer the single `roi_level` from each input.
+Older inputs without it are parcels; mixed levels and identifiers inconsistent
+with the declared level raise errors, including an unselected raw/scaled family
+with inconsistent identifiers. The level is retained on unmatched clinical
+rows and recorded in results, manifests, and audit metadata. Configuration
+dimensions and the shared numerical engine are unchanged.
+
+Prepare the two extraction CSVs separately. Parcel output keeps the existing
+`<field_name>_clinical_master.csv` name; cortex output uses
+`<field_name>_cortex_clinical_master.csv`, including when its clinical cohort is
+empty. Raw cortex values use the same per-series stimulation scaling as
+parcels, and correlation never applies that factor again.
+
+Cortex `roi_name` is the canonical cortex name plus side, for example
+`Primary_Visual_L`. Group metadata comprises `LR`, `cortex`, `Cortex_ID`,
+`Lobe`, and JSON lists `member_regions`, `member_lobes`, and
+`source_cortex_names`. `Lobe` is blank when the members span multiple lobes.
+The explicit ID15 source alias `Temporo-Parieto_Occipital_Junction` resolves to
+`Temporo-Parieto-Occipital_Junction`; original source names remain recorded.
+Saved-run annotation supports both levels, copying original audit bytes and
+preserving the input run. No arbitrary member parcel supplies group metadata.
+
+With the current 12 pooled configurations, cortex output has **528 hypotheses
+per family and 1,056 total**. Separate datasets give 24 configurations and
+**1,056 per family / 2,112 total**. These counts describe the configured layout.
 
 ## Input and current state
 
@@ -174,8 +218,9 @@ art rather than making HCP depend on a PCA-specific API.
 Adapters remain specific:
 
 - **HCP:** wide master, raw/scaled feature families, original `lh.`/`rh.` labels,
-  hemisphere annotations, and 360 labeled parcels. Do not invent network
-  assignments.
+  hemisphere annotations, and either 360 labeled parcels or 44 cortex groups
+  in the current atlas. Respect the input's single `roi_level`. Do not invent
+  network assignments.
 - **Yeo:** existing long-to-wide conversion, ROI annotations, and seven
   bilateral network means. Preserve equal weighting of regional means before
   correlation. Retain its existing raw/brain-normalized master behavior.
@@ -219,7 +264,8 @@ python cli/hcp/correlations.py \
 ```
 
 The launcher forwards CLI options and accepts `HCP_ALL_DATASETS=true|false`,
-default `false`.
+default `true`. The Python CLI and library default remain separate datasets;
+set `HCP_ALL_DATASETS=false` for that behavior through the study launcher.
 
 ## Acceptance checks
 
@@ -234,6 +280,12 @@ Use synthetic fixtures to verify:
 - Distinct treatment series sharing a mesh remain distinct observations.
 - Equivalent HCP-wide and Yeo-long inputs produce identical shared-core results.
 - Raw/scaled families remain separate; field names remain unchanged.
+- Parcel and cortex levels remain separate; absent level metadata retains
+  legacy parcel behavior and inconsistent identifiers raise errors.
+- Cortex clinical masters retain level metadata on unmatched/empty cohorts,
+  use their distinct filename, and scale once with each series' recorded factor.
+- Cortex result/audit names, member metadata, source aliases and significant
+  mirrors remain aligned with the full original feature order.
 - Only the two explicitly excluded parcels are omitted.
 - Independent tied-rank and exact-permutation tests still pass.
 - Monte Carlo correction, deterministic seeds, and row-order invariance remain
@@ -253,14 +305,16 @@ tests/test_hcp_clinical_table.py
 
 ## Permissions and boundaries
 
-The `--all-datasets` extension is code-only work: do not execute tests,
-correlation analysis, or jobs for that extension. Static syntax checks are
+The `--all-datasets`, region-label, and cortex extensions are code-only work:
+do not execute tests, extraction, preparation, correlation analysis, saved-run
+annotation, or jobs for these extensions. Static syntax checks are
 allowed. Earlier implementation validation described above predates this
-extension.
+restriction. New synthetic regression tests are written as source only.
 
 - Do not read anything under `/projects/p32903/Alex2/datasets` or its
   `/gpfs/projects/p32903/Alex2/datasets` equivalent.
 - Do not reopen clinical workbooks, meshes, or m2m assets.
 - Do not submit jobs.
-- Validate implementation with synthetic fixtures. This handoff itself does
-  not authorize launching formal analysis jobs.
+- Retain synthetic fixtures for later authorized validation. This handoff
+  itself does not authorize launching formal analysis jobs or executing tests
+  for the current extensions.

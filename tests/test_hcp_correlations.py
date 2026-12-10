@@ -50,6 +50,34 @@ def synthetic_hcp_region_labels(tmp_path, monkeypatch):
     return path
 
 
+@pytest.fixture
+def cortex_region_labels(tmp_path):
+    """A complete 22-group-per-side lookup, including multilobe and ID15 cases."""
+    path = tmp_path / "synthetic cortex labels.csv"
+    fields = ["region", "LR", "regionLongName", "cortex", "Cortex_ID", "Lobe"]
+    rows = []
+    for side in ("L", "R"):
+        for cortex_id in range(1, 23):
+            name = ("Primary_Visual" if cortex_id == 1 else
+                    "Temporo-Parieto-Occipital_Junction" if cortex_id == 15 else
+                    f"Synthetic_Cortex_{cortex_id}")
+            row = {"region": f"member_{cortex_id}", "LR": side,
+                   "regionLongName": f"Member {cortex_id} {side}", "cortex": name,
+                   "Cortex_ID": str(cortex_id),
+                   "Lobe": "Occipital" if cortex_id == 2 else "Synthetic lobe"}
+            rows.append(row)
+            if cortex_id == 2:
+                rows.append({**row, "region": "member_2_extra", "Lobe": "Parietal"})
+            if cortex_id == 15 and side == "L":
+                rows.append({**row, "region": "member_15_alias",
+                             "cortex": "Temporo-Parieto_Occipital_Junction"})
+    with path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    return path
+
+
 def master_fixture(field_name="magnE_mean", **configuration):
     """Four series, including two people-series sharing a recorded mesh path."""
     config = {**CONFIG, **configuration, "field_name": field_name}
@@ -98,6 +126,24 @@ def disjoint_dataset_master_fixture(field_name="magnE_mean", **configuration):
     return pd.concat([original, synthsr], ignore_index=True)
 
 
+def cortex_master_fixture(field_name="magnE_mean", *, disjoint=False, **configuration):
+    builder = disjoint_dataset_master_fixture if disjoint else master_fixture
+    table = builder(field_name=field_name, **configuration)
+    parcel_columns = [column for column in table if column.startswith((
+        f"{field_name}_lh.", f"{field_name}_rh.",
+        f"{field_name}_scaled_lh.", f"{field_name}_scaled_rh.",
+    ))]
+    values = {}
+    for hemisphere in ("lh", "rh"):
+        for cortex_id in range(1, 23):
+            for family in ("", "scaled_"):
+                values[f"{field_name}_{family}{hemisphere}.cortex_{cortex_id}"] = (
+                    table[f"{field_name}_{family}{hemisphere}.V1"] + cortex_id
+                )
+    return pd.concat([table.drop(columns=parcel_columns).assign(roi_level="cortex"),
+                      pd.DataFrame(values, index=table.index)], axis=1)
+
+
 def collect(master, **options):
     return list(iter_hcp_correlations(master, **{**OPTIONS, **options}))
 
@@ -122,7 +168,8 @@ def test_every_configuration_dimension_is_filtered_before_key_validation():
     outputs = collect(master)
     assert len(outputs) == 12
     for output in outputs:
-        assert set(output.configuration) == set(CONFIG)
+        assert set(output.configuration) == {*CONFIG, "roi_statistic"}
+        assert output.configuration["roi_statistic"] == "mean"
         assert output.results["n"].eq(4).all()
         assert output.results["n_series"].eq(4).all()
         assert output.results["n_people"].eq(3).all()
@@ -316,7 +363,12 @@ def test_all_datasets_requires_a_boolean_before_creating_output(tmp_path, invali
     assert not output.exists()
 
 
-def test_pooled_current_cohort_shape_has_12_configurations_and_8640_hypotheses(monkeypatch):
+@pytest.mark.parametrize("roi_level,n_features,expected_per_family", [
+    ("parcel", 360, 4320), ("cortex", 44, 528),
+])
+def test_pooled_current_cohort_shape_and_level_hypothesis_counts(monkeypatch, cortex_region_labels,
+                                                               roi_level, n_features,
+                                                               expected_per_family):
     """Validate full grouping/counts with a numerical stub, not a full analysis."""
     records = []
     for root, n_series, n_people in (("original", 16, 11), ("synthsr", 19, 15)):
@@ -327,8 +379,10 @@ def test_pooled_current_cohort_shape_has_12_configurations_and_8640_hypotheses(m
                 "series_num": 1 + series_index // n_people,
                 "cgi_change": 1 + series_index % 5,
             })
-    base = pd.DataFrame(records)
-    parcels = [f"{hemi}.parcel{number}" for hemi in ("lh", "rh") for number in range(180)]
+    base = pd.DataFrame(records).assign(roi_level=roi_level)
+    parcels = ([f"{hemi}.parcel{number}" for hemi in ("lh", "rh") for number in range(180)]
+               if roi_level == "parcel" else
+               [f"{hemi}.cortex_{number}" for hemi in ("lh", "rh") for number in range(1, 23)])
     values = pd.DataFrame({f"magnE_mean_{family}{parcel}": np.arange(35) + 1
                            for family in ("", "scaled_") for parcel in parcels})
     base = pd.concat([base, values], axis=1)
@@ -350,17 +404,97 @@ def test_pooled_current_cohort_shape_has_12_configurations_and_8640_hypotheses(m
 
     monkeypatch.setattr(hcp_correlations, "correlate_predictors", capture_core)
 
-    outputs = collect(master, all_datasets=True)
+    outputs = collect(master, all_datasets=True,
+                      region_labels_path=cortex_region_labels if roi_level == "cortex" else None)
 
     assert len(master) == 420
     assert len(outputs) == len(calls) == 24
-    assert all(shape == (35, 360) and keys.is_unique for shape, keys in calls)
+    assert all(shape == (35, n_features) and keys.is_unique for shape, keys in calls)
     assert all(output.results["n_series"].eq(35).all() for output in outputs)
     assert all(output.results["n_people"].eq(26).all() for output in outputs)
     assert len({tuple(output.configuration.values()) for output in outputs}) == 12
     assert {family: sum(len(output.results) for output in outputs if output.value_type == family)
-            for family in ("raw", "scaled")} == {"raw": 4320, "scaled": 4320}
-    assert sum(len(output.results) for output in outputs) == 8640
+            for family in ("raw", "scaled")} == {"raw": expected_per_family, "scaled": expected_per_family}
+    assert sum(len(output.results) for output in outputs) == 2 * expected_per_family
+
+
+@pytest.mark.parametrize("all_datasets,n_series,n_people,n_outputs", [
+    (False, 4, 3, 4), (True, 8, 6, 2),
+])
+def test_cortex_correlations_keep_all_44_groups_and_match_shared_statistics(
+    cortex_region_labels, all_datasets, n_series, n_people, n_outputs,
+):
+    master = cortex_master_fixture(disjoint=True)
+
+    outputs = collect(master, all_datasets=all_datasets, region_labels_path=cortex_region_labels)
+
+    assert len(outputs) == n_outputs
+    for output in outputs:
+        assert len(output.results) == 44
+        assert output.results["roi_level"].eq("cortex").all()
+        assert output.results["n_series"].eq(n_series).all()
+        assert output.results["n_people"].eq(n_people).all()
+        root = output.configuration["dataset_root"]
+        subset = master if all_datasets else master.loc[master["dataset_root"].eq(root)]
+        indexed = subset.set_index(["person_id", "series_num"])
+        features = output.results["x"].tolist()
+        reference = correlate_predictors(indexed[features], indexed["cgi_change"], **OPTIONS)
+        columns = ["x", "n", "rho", "p_value", "permutation_statistic", "p_permutation"]
+        pd.testing.assert_frame_equal(output.results[columns], reference.results[columns])
+        np.testing.assert_array_equal(output.audit.null_distributions, reference.null_distributions)
+        np.testing.assert_array_equal(output.audit.x_ranks, reference.x_ranks)
+        first = output.results.set_index("roi_org").loc["lh.cortex_1"]
+        assert first["roi_name"] == "Primary_Visual_L"
+        assert str(first["Cortex_ID"]) == "1"
+        multilobe = output.results.set_index("roi_org").loc["lh.cortex_2"]
+        assert multilobe["Lobe"] == ""
+        assert json.loads(multilobe["member_lobes"]) == ["Occipital", "Parietal"]
+        assert json.loads(multilobe["member_regions"]) == ["lh.member_2", "lh.member_2_extra"]
+        alias = output.results.set_index("roi_org").loc["lh.cortex_15"]
+        assert alias["roi_name"] == "Temporo-Parieto-Occipital_Junction_L"
+        assert set(json.loads(alias["source_cortex_names"])) == {
+            "Temporo-Parieto-Occipital_Junction", "Temporo-Parieto_Occipital_Junction",
+        }
+
+
+@pytest.mark.parametrize("problem", ["mixed_rows", "missing_level", "parcel_columns",
+                                    "wrong_declared_level", "unselected_scaled_parcel"])
+def test_cortex_level_or_identifier_mismatches_fail_before_output(tmp_path, cortex_region_labels, problem):
+    master = cortex_master_fixture()
+    values = "both"
+    if problem == "mixed_rows":
+        master.loc[0, "roi_level"] = "parcel"
+    elif problem == "missing_level":
+        master = master.drop(columns="roi_level")
+    elif problem == "parcel_columns":
+        master["magnE_mean_lh.V1"] = [1, 2, 3, 4]
+        master["magnE_mean_scaled_lh.V1"] = [4, 3, 2, 1]
+    elif problem == "unselected_scaled_parcel":
+        master["magnE_mean_scaled_lh.V1"] = [4, 3, 2, 1]
+        values = "raw"
+    else:
+        master["roi_level"] = "parcel"
+    path = tmp_path / "mixed master.csv"
+    master.to_csv(path, index=False)
+    output = tmp_path / "invalid level output"
+
+    with pytest.raises(ValueError, match="level|parcel|cortex"):
+        run_hcp_correlations(path, output_dir=output, region_labels_path=cortex_region_labels,
+                             values=values, skip_permutations=True, **OPTIONS)
+
+    assert not output.exists()
+
+
+def test_legacy_parcel_master_and_explicit_parcel_level_have_equal_statistics():
+    legacy = master_fixture()
+
+    inferred = collect(legacy)
+    explicit = collect(legacy.assign(roi_level="parcel"))
+
+    for old, new in zip(inferred, explicit):
+        assert old.results["roi_level"].eq("parcel").all()
+        pd.testing.assert_frame_equal(old.results, new.results)
+        np.testing.assert_array_equal(old.audit.null_distributions, new.audit.null_distributions)
 
 
 @pytest.mark.parametrize("field_name", ["magnE_mean", "magnJ", "field_with_many_underscores"])
@@ -397,6 +531,34 @@ def test_other_field_rows_never_enter_selected_observations():
         assert len(outputs) == 2
         assert all(output.results["n_series"].eq(4).all() for output in outputs)
         assert all(output.configuration["field_name"] == field_name for output in outputs)
+
+
+def test_normalized_prepared_values_are_used_once_and_brain_mean_remains_metadata():
+    master = master_fixture()
+    master["magnE_mean_brain_mean"] = [2.0, 4.0, 2.0, 3.0]
+    master["normalization_method"] = "divide"
+    master["normalization_column"] = "magnE_mean_brain_mean"
+    for parcel in PARCELS:
+        raw = f"magnE_mean_{parcel}"
+        master[raw] = master[raw] / master["magnE_mean_brain_mean"]
+        master[f"magnE_mean_scaled_{parcel}"] = master[raw] * master["ef_sf"]
+    indexed = master.set_index(["person_id", "series_num"]).sort_index()
+
+    outputs = collect(master)
+
+    assert len(outputs) == 2
+    metadata_columns = ["magnE_mean_brain_mean", "normalization_method", "normalization_column"]
+    for output in outputs:
+        prefix = "magnE_mean_" + ("scaled_" if output.value_type == "scaled" else "")
+        features = [prefix + parcel for parcel in sorted(PARCELS)]
+        assert output.results["x"].tolist() == features
+        reference = correlate_predictors(indexed[features], indexed["cgi_change"], **OPTIONS)
+        pd.testing.assert_frame_equal(output.audit.results, reference.results)
+        np.testing.assert_allclose(output.audit.x_ranks, reference.x_ranks)
+        pd.testing.assert_frame_equal(
+            output.sample_metadata.set_index(["person_id", "series_num"])[metadata_columns],
+            indexed[metadata_columns],
+        )
 
 
 @pytest.mark.parametrize("value_type", ["raw", "scaled"])
@@ -633,7 +795,7 @@ def test_workflow_writes_separate_csvs_and_reconstructable_compressed_audits(tmp
             assert audit["x_ranks"].shape == (4, 3)
             assert audit["y_ranks"].shape == (4,)
             assert audit["feature_roi_names"].tolist() == table["roi_name"].tolist()
-            assert json.loads(audit["feature_atlas_metadata_json"].item()) == table[label_columns].to_dict(orient="records")
+            assert json.loads(audit["feature_atlas_metadata_json"].item()) == table[["roi_level", *label_columns]].to_dict(orient="records")
             samples = json.loads(audit["sample_keys_json"].item())
             assert len(samples) == 4
             metadata = json.loads(audit["sample_metadata_json"].item())
@@ -714,11 +876,62 @@ def test_future_run_loads_region_labels_once_for_all_configurations(tmp_path, mo
         with (output / f"spearman_{family}.csv").open(newline="") as handle:
             all_rows = list(csv.DictReader(handle))
         for group in (group for group in manifest["groups"] if group["value_type"] == family):
-            expected = [{column: row[column] for column in label_columns} for row in all_rows
+            expected = [{column: row[column] for column in ["roi_level", *label_columns]} for row in all_rows
                         if row["permutation_audit_path"] == group["audit_path"]]
             with np.load(output / group["audit_path"], allow_pickle=False) as audit:
                 assert json.loads(audit["feature_atlas_metadata_json"].item()) == expected
                 assert audit["feature_roi_names"].tolist() == [row["roi_name"] for row in expected]
+
+
+def test_cortex_workflow_preserves_level_and_feature_metadata_in_all_saved_outputs(
+    tmp_path, cortex_region_labels,
+):
+    master = tmp_path / "cortex clinical master.csv"
+    cortex_master_fixture(disjoint=True).to_csv(master, index=False)
+    original = master.read_bytes()
+
+    output = run_hcp_correlations(
+        master, output_dir=tmp_path / "cortex run", region_labels_path=cortex_region_labels,
+        all_datasets=True, skip_permutations=True, **OPTIONS,
+    )
+
+    manifest = json.loads((output / "manifest.json").read_text())
+    child = output / "significant"
+    child_manifest = json.loads((child / "manifest.json").read_text())
+    assert manifest["roi_level"] == child_manifest["roi_level"] == "cortex"
+    assert manifest["region_labels"]["roi_level"] == "cortex"
+    assert manifest["n_configurations"] == 1
+    assert manifest["n_hypotheses"] == 88
+    assert manifest["dataset_mode"] == "pooled"
+    label_columns = ["roi_level", "roi_name", *manifest["region_labels"]["retained_columns"]]
+    for family in ("raw", "scaled"):
+        path = output / f"spearman_{family}.csv"
+        strings = pd.read_csv(path, dtype=str, keep_default_na=False)
+        numeric = pd.read_csv(path)
+        filtered = pd.read_csv(child / path.name, dtype=str, keep_default_na=False)
+        assert len(strings) == 44
+        assert strings["roi_level"].eq("cortex").all()
+        assert set(strings["Cortex_ID"]) == {str(number) for number in range(1, 23)}
+        assert strings.loc[strings["roi"].eq("cortex_2"), "Lobe"].eq("").all()
+        expected = strings.loc[numeric["p_value"].le(0.05) | numeric["r_squared"].ge(0.1)]
+        pd.testing.assert_frame_equal(filtered, expected.reset_index(drop=True))
+        audit_path = strings["permutation_audit_path"].iloc[0]
+        assert (child / audit_path).read_bytes() == (output / audit_path).read_bytes()
+        with np.load(output / audit_path, allow_pickle=False) as audit:
+            assert audit["null_distributions"].shape == (44, 0)
+            assert audit["x_ranks"].shape == (8, 44)
+            assert json.loads(audit["feature_atlas_metadata_json"].item()) == strings[label_columns].to_dict(orient="records")
+            assert audit["feature_roi_names"].tolist() == strings["roi_name"].tolist()
+            metadata = json.loads(audit["audit_metadata_json"].item())
+            assert metadata["roi_level"] == "cortex"
+            assert metadata["region_labels"] == manifest["region_labels"]
+            for row in filtered.itertuples():
+                assert audit["feature_names"][int(row.permutation_feature_index)] == row.x
+        for group in (group for group in manifest["groups"] if group["value_type"] == family):
+            assert group["roi_level"] == "cortex"
+            assert group["n_features"] == 44
+        assert manifest["results"][family]["sha256"] == sha256(path.read_bytes()).hexdigest()
+    assert master.read_bytes() == original
 
 
 def test_future_run_rejects_unmapped_parcels_before_creating_output(tmp_path):
@@ -1004,3 +1217,28 @@ def test_cli_runs_on_synthetic_master_without_result_environment(tmp_path):
     assert result["field_name"].eq("magnJ").all()
     assert result["permutation_seed"].eq(17).all()
     assert not (tmp_path / "cli-run/spearman_raw.csv").exists()
+
+
+@pytest.mark.parametrize("statistic", ["trimmean_5", "percentile_95"])
+def test_roi_statistic_is_preserved_in_saved_legacy_correlation_outputs(tmp_path, statistic):
+    master = tmp_path / "master.csv"
+    master_fixture().assign(roi_statistic=statistic).to_csv(master, index=False)
+    output = run_hcp_correlations(master, output_dir=tmp_path / "run", **OPTIONS)
+    manifest = json.loads((output / "manifest.json").read_text())
+    assert manifest["roi_statistic"] == statistic
+    assert manifest["settings"]["roi_statistic"] == statistic
+    results = pd.read_csv(output / "spearman_raw.csv")
+    assert results["roi_statistic"].eq(statistic).all()
+    assert results["metric"].eq(statistic).all()
+    with np.load(output / results["permutation_audit_path"].iloc[0], allow_pickle=False) as audit:
+        metadata = json.loads(str(audit["audit_metadata_json"]))
+        assert metadata["configuration"]["roi_statistic"] == statistic
+
+
+def test_legacy_hcp_master_rejects_mixed_statistics_before_duplicate_keys():
+    master = pd.concat([
+        master_fixture().assign(roi_statistic="mean"),
+        master_fixture().assign(roi_statistic="percentile_95"),
+    ], ignore_index=True)
+    with pytest.raises(ValueError, match="roi_statistic.*mixed|mixed.*ROI statistics"):
+        collect(master)

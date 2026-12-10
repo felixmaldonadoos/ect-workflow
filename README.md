@@ -48,6 +48,8 @@ Reusable NIfTI and mixed-effects submission adapters are in `cli/slurm/`. Config
 | Structure and migration | [Architecture](docs/ARCHITECTURE.md) |
 | Meshing and FreeSurfer | [Preprocessing](docs/PREPROCESSING.md) |
 | Yeo2011 | [ROI extraction and correlations](docs/yeo2011/README.md) |
+| Generic master correlations | [Atlas-independent Spearman and permutation tests](cli/postprocessing/README.md) |
+| Clinical ROI summaries | [Mean, trimmed mean, and percentile masters](docs/ROI_STATISTICS.md) |
 | HCP correlations | [Prepared-master Spearman analysis](docs/HCP_CORRELATIONS_README.md) |
 | NIfTI PCA | [NIfTI PCA](docs/NIFTI_PCA_README.md) |
 | Mixed-effects models and AIC | [Series models](docs/SERIES_MIXED_EFFECTS_README.md) |

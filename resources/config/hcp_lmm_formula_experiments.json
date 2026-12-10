@@ -1,0 +1,55 @@
+{
+  "master_path": "/projects/p32903/Alex2/results/hcp/hcp_20261206_1/clinical/magnE_mean_clinical_master.csv",
+  "field_name": "magnE_mean",
+  "all_datasets": true,
+  "experiments": [
+    {
+      "name": "baseline_off_ef_on_age_sex_on_electrode_on",
+      "sex_effect": "fixed",
+      "formula": "cgi_change ~ E:ef_sf + age + C(sex)",
+      "null_formula": "cgi_change ~ electrode_placement + age * C(sex) + cgi_baseline"
+    },
+    {
+      "name": "baseline_off_ef_off_age_sex_on_electrode_on",
+      "sex_effect": "fixed",
+      "formula": "cgi_change ~ E + age + C(sex)",
+      "null_formula": "cgi_change ~ electrode_placement + age * C(sex) + cgi_baseline"
+    },
+    {
+      "name": "baseline_on_ef_on_age_sex_on_electrode_on",
+      "sex_effect": "fixed",
+      "formula": "cgi_change ~ cgi_baseline + E:ef_sf + age + C(sex)",
+      "null_formula": "cgi_change ~ electrode_placement + age * C(sex) + cgi_baseline"
+    },
+    {
+      "name": "baseline_on_ef_off_age_sex_on_electrode_on",
+      "sex_effect": "fixed",
+      "formula": "cgi_change ~ cgi_baseline + E + age + C(sex)",
+      "null_formula": "cgi_change ~ electrode_placement + age * C(sex) + cgi_baseline"
+    },
+    {
+      "name": "baseline_off_ef_on_age_sex_on_electrode_on_null_baseline_off",
+      "sex_effect": "fixed",
+      "formula": "cgi_change ~ E:ef_sf + age + C(sex)",
+      "null_formula": "cgi_change ~ electrode_placement + age * C(sex)"
+    },
+    {
+      "name": "baseline_off_ef_off_age_sex_on_electrode_on_null_baseline_off",
+      "sex_effect": "fixed",
+      "formula": "cgi_change ~ E + age + C(sex)",
+      "null_formula": "cgi_change ~ electrode_placement + age * C(sex)"
+    },
+    {
+      "name": "baseline_on_ef_on_age_sex_on_electrode_on_null_baseline_off",
+      "sex_effect": "fixed",
+      "formula": "cgi_change ~ cgi_baseline + E:ef_sf + age + C(sex)",
+      "null_formula": "cgi_change ~ electrode_placement + age * C(sex)"
+    },
+    {
+      "name": "baseline_on_ef_off_age_sex_on_electrode_on_null_baseline_off",
+      "sex_effect": "fixed",
+      "formula": "cgi_change ~ cgi_baseline + E + age + C(sex)",
+      "null_formula": "cgi_change ~ electrode_placement + age * C(sex)"
+    }
+  ]
+}

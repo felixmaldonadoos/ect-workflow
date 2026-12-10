@@ -1,0 +1,144 @@
+"""Adapt cached HCP parcel fields to independent treatment-course models."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from simnibs_parcel_analysis.hcp_correlations import (
+    _dataset_provenance, _groups, _prepare_master,
+)
+from simnibs_parcel_analysis.roi_statistics import resolve_roi_statistic
+
+from .adapters import _read_csv
+from .cohort import canonical_cohort, cohort_sha256
+from .model_spec import get_model_spec, resolve_formula_options
+
+
+MODEL_VARIANT = "baseline_dose"
+CONFIGURATION_COLUMNS = ["asf", "dataset_root", "model_type_dir", "step", "threshold", "field_name"]
+COURSE_COLUMNS = ["person_id", "series_num"]
+
+
+@dataclass
+class HCPConfiguration:
+    identity: dict
+    frame: pd.DataFrame
+    cohort: pd.DataFrame
+    cohort_sha256: str
+    provenance: dict
+
+
+@dataclass
+class PreparedHCP:
+    master: pd.DataFrame
+    configurations: list[HCPConfiguration]
+    features: dict[str, str]
+    unassigned_courses: pd.DataFrame
+
+
+def adapt_hcp_master(master, *, field_name="magnE_mean", all_datasets=False, features=None,
+                     include_baseline=True, include_ef_interaction=True, age_sex_interaction=False,
+                     formula=None, null_formula=None):
+    """Validate clinical covariates and separate configurations before modeling.
+
+    Raw columns are selected with the HCP adapter's exact hemisphere prefixes;
+    already scaled columns never become E. Person IDs are observation keys only.
+    """
+    options = resolve_formula_options(
+        include_baseline=include_baseline, include_ef_interaction=include_ef_interaction,
+        age_sex_interaction=age_sex_interaction, formula=formula, null_formula=null_formula,
+    )
+    spec = get_model_spec("fixed", model_variant=MODEL_VARIANT, **options)
+    cohort_options = {"model_variant": MODEL_VARIANT, "include_baseline": options["include_baseline"],
+                      "extra_columns": spec.get("cohort_extra_columns", [])}
+    selected, selections = _prepare_master(
+        master, field_name, "cgi_change", "raw", all_datasets=all_datasets,
+    )
+    roi_statistic = resolve_roi_statistic(selected)
+    numeric = ["cgi_start", "cgi_end", "cgi_change", "age", "ef_sf"]
+    for column in [*numeric, "sex"]:
+        if column not in selected:
+            raise ValueError(f"Missing HCP model covariate: {column}")
+    for column in numeric:
+        if selected[column].map(lambda value: isinstance(value, (bool, np.bool_))).any():
+            raise ValueError(f"Boolean model covariate: {column}")
+        selected[column] = pd.to_numeric(selected[column], errors="raise")
+        if not np.isfinite(selected[column].to_numpy(float)).all():
+            raise ValueError(f"Missing or nonfinite HCP model covariate: {column}")
+    if not np.allclose(selected.cgi_change, selected.cgi_start - selected.cgi_end, rtol=0, atol=1e-12):
+        raise ValueError("cgi_change must equal cgi_start - cgi_end; supplied outcomes were not changed")
+    if selected.age.lt(0).any() or selected.ef_sf.le(0).any():
+        raise ValueError("HCP age must be nonnegative and ef_sf must be positive")
+    sex = selected.sex.astype("string")
+    if (sex.isna().any() or not sex.eq(sex.str.strip()).all()
+            or sex.str.casefold().isin(["", "nan", "none", "null", "<na>", "unknown", "n/a"]).any()):
+        raise ValueError("sex must contain complete, unpadded categories")
+    selected["sex"] = sex.astype(str)
+    # Validate all null covariates across every repeated configuration copy.
+    canonical_cohort(selected, **cohort_options)
+    chosen = selections["raw"]
+    if features is not None:
+        requested = list(features)
+        if not requested or len(set(requested)) != len(requested):
+            raise ValueError("Requested parcel names must be nonempty and unique")
+        missing = set(requested) - set(chosen)
+        if missing:
+            raise ValueError(f"Requested labeled parcels are absent: {sorted(missing)}")
+        chosen = {label: chosen[label] for label in sorted(requested)}
+    configurations = []
+    for identity, group in _groups(selected, all_datasets=all_datasets):
+        identity["roi_statistic"] = roi_statistic
+        group = group.sort_values(COURSE_COLUMNS).reset_index(drop=True)
+        for label, column in chosen.items():
+            values = pd.to_numeric(group[column], errors="raise").to_numpy(float)
+            if not np.isfinite(values).all() or (values < 0).any():
+                raise ValueError(f"configuration={identity}, parcel={label}: raw E must be finite and nonnegative")
+            if not np.isfinite(values * group.ef_sf.to_numpy(float)).all():
+                raise ValueError(f"configuration={identity}, parcel={label}: E * ef_sf overflow")
+            group[column] = values
+        cohort = canonical_cohort(group, **cohort_options)
+        if len(cohort) != len(group):
+            raise ValueError(f"Duplicate course observations in configuration={identity}")
+        configurations.append(HCPConfiguration(
+            identity, group, cohort, cohort_sha256(cohort, **cohort_options),
+            _dataset_provenance(group, all_datasets=all_datasets),
+        ))
+    return PreparedHCP(selected, configurations, chosen, pd.DataFrame())
+
+
+def load_hcp_inputs(master_path, *, field_name="magnE_mean", all_datasets=False, features=None,
+                    include_baseline=True, include_ef_interaction=True, age_sex_interaction=False,
+                    formula=None, null_formula=None):
+    """Read saved postprocessing outputs without reconstructing clinical joins.
+
+    Recorded scan choices, placement fallbacks, stimulation settings, outcomes,
+    and mesh paths are kept exactly as supplied. No workbook or mesh is opened.
+    """
+    path = Path(master_path)
+    prepared = adapt_hcp_master(
+        _read_csv(path), field_name=field_name,
+        all_datasets=all_datasets, features=features,
+        include_baseline=include_baseline, include_ef_interaction=include_ef_interaction,
+        age_sex_interaction=age_sex_interaction, formula=formula, null_formula=null_formula,
+    )
+    audit = path.parent / "unassigned_clinical_series.csv"
+    if audit.is_file():
+        prepared.unassigned_courses = pd.read_csv(audit)
+    return prepared
+
+
+def feature_frame(frame, feature_id, column):
+    """Build one complete numeric design, without adding observation rows."""
+    # Keep source columns so each fit can be traced to its modeled scan/mesh.
+    field_name = frame.field_name.iloc[0]
+    prefixes = tuple(f"{field_name}_{family}{hemisphere}." for family in ("", "scaled_")
+                     for hemisphere in ("lh", "rh"))
+    data = frame[[name for name in frame if not name.startswith(prefixes)]].copy()
+    data["feature_id"] = feature_id
+    data["E"] = pd.to_numeric(frame[column], errors="raise").astype(float)
+    data["E_x_ef_sf"] = data.E * data.ef_sf
+    return data

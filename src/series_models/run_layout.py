@@ -13,10 +13,29 @@ from .model_spec import get_model_spec
 
 
 def run_configuration(sex_effect: str, fit_settings: dict, field_name: str = "magnE_mean", *, prepare_only: bool = False) -> dict:
-    feature = get_model_spec(sex_effect)
-    null = get_model_spec(sex_effect, null=True)
     settings = {"reml": False, "optimizer": "powell", "maxiter": 2000,
                 "boundary_tolerance": 1e-8, **fit_settings, "sex_effect": sex_effect}
+    model_options = {
+        "model_variant": settings.get("model_variant", "legacy"),
+        "include_baseline": settings.get("include_baseline", True),
+        "include_ef_interaction": settings.get("include_ef_interaction", True),
+        "age_sex_interaction": settings.get("age_sex_interaction", False),
+        "formula": settings.get("formula"), "null_formula": settings.get("null_formula"),
+    }
+    feature = get_model_spec(sex_effect, **model_options)
+    null = get_model_spec(sex_effect, null=True, **model_options)
+    if feature["custom_formula"]:
+        settings.update(feature["formula_options"])
+    # Legacy manifests predate this optional fitter setting. Its default must
+    # not change the scientific configuration of existing/default runs.
+    if settings.get("model_variant") == "legacy":
+        settings.pop("model_variant")
+    for name, default in (("include_baseline", True), ("include_ef_interaction", True), ("age_sex_interaction", False)):
+        if settings.get(name) is default:
+            settings.pop(name)
+    for name in ("formula", "null_formula"):
+        if settings.get(name) is None:
+            settings.pop(name, None)
     return {
         "sex_effect_choice": sex_effect, "sex_effect": feature["sex_effect"],
         "feature_model_id": feature["model_id"], "feature_formula": feature["fixed_formula"],

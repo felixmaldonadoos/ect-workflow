@@ -15,6 +15,7 @@ import pytest
 from simnibs_parcel_analysis.hcp_labels import (
     HCPRegionLabels,
     annotate_hcp_regions,
+    build_cortex_region_labels,
     label_saved_hcp_run,
     load_hcp_region_labels,
 )
@@ -29,6 +30,10 @@ LABEL_ROWS = [
 MINIMAL_METADATA_COLUMNS = ["region", "LR", "regionLongName"]
 ATLAS_METADATA_COLUMNS = ["regionName", "regionLongName", "regionIdLabel", "LR", "region",
                           "Lobe", "cortex", "regionID", "Cortex_ID"]
+CORTEX_METADATA_COLUMNS = ["LR", "cortex", "Cortex_ID", "Lobe", "member_regions",
+                           "member_lobes", "source_cortex_names"]
+CORTEX_15_NAME = "Temporo-Parieto-Occipital_Junction"
+CORTEX_15_SOURCE_ALIAS = "Temporo-Parieto_Occipital_Junction"
 
 
 def write_labels(path, rows=None, fields=("region", "LR", "regionLongName")):
@@ -57,6 +62,30 @@ def write_expanded_labels(path):
                         [*ATLAS_METADATA_COLUMNS, "x-cog", "y-cog", "z-cog", "volmm"])
 
 
+def cortex_label_rows():
+    rows = [
+        {**row, "cortex": "Primary_Visual", "Cortex_ID": "1",
+         "Lobe": "Occ" if row["region"] == "V1" else "Par"}
+        for row in LABEL_ROWS
+    ]
+    for side in ("L", "R"):
+        for region, lobe in (("PSL", "Par"), ("STV", "Temp")):
+            rows.append({
+                "region": region, "LR": side, "regionLongName": f"{region}_long_{side}",
+                "cortex": (CORTEX_15_SOURCE_ALIAS if side == "L" and region == "PSL"
+                           else CORTEX_15_NAME),
+                "Cortex_ID": "15", "Lobe": lobe,
+            })
+    return rows
+
+
+def write_cortex_labels(path, rows=None, fields=None):
+    return write_labels(
+        path, cortex_label_rows() if rows is None else rows,
+        ("region", "LR", "regionLongName", "cortex", "Cortex_ID", "Lobe") if fields is None else fields,
+    )
+
+
 def read_csv_strings(path):
     with path.open(newline="") as handle:
         reader = csv.DictReader(handle)
@@ -68,14 +97,14 @@ def tree_bytes(directory):
             for path in directory.rglob("*") if path.is_file()}
 
 
-def saved_run_fixture(path, *, with_significant=True):
+def saved_run_fixture(path, *, with_significant=True, roi_level=None, empty_significant=False):
     """Write already computed results; no correlation workflow is involved."""
     path.mkdir()
     (path / "audit").mkdir()
     if with_significant:
         (path / "significant/audit").mkdir(parents=True)
     manifests = {}
-    for name, row_count in (("root", 2), ("significant", 1)):
+    for name, row_count in (("root", 2), ("significant", 0 if empty_significant else 1)):
         if name == "significant" and not with_significant:
             continue
         directory = path if name == "root" else path / name
@@ -86,13 +115,17 @@ def saved_run_fixture(path, *, with_significant=True):
             "source_master_sha256": "0" * 64,
             "settings": {"skip_permutations": True}, "custom_metadata": "keep me",
         }
+        if roi_level is not None:
+            manifest["roi_level"] = roi_level
+            manifest["settings"]["roi_level"] = roi_level
+        roi_code = "cortex_1" if roi_level == "cortex" else "V1"
         for family in ("raw", "scaled"):
             prefix = "magnE_mean_" + ("scaled_" if family == "scaled" else "")
             audit_path = f"audit/configuration_0001_{family}.npz"
             if name == "root":
                 np.savez_compressed(
                     directory / audit_path,
-                    feature_names=np.asarray([prefix + "lh.V1", prefix + "rh.V1"]),
+                    feature_names=np.asarray([prefix + f"lh.{roi_code}", prefix + f"rh.{roi_code}"]),
                     null_distributions=np.empty((2, 0)),
                     x_ranks=np.zeros((16, 2)), y_ranks=np.zeros(16),
                 )
@@ -101,18 +134,26 @@ def saved_run_fixture(path, *, with_significant=True):
             columns = ["x", "y", "n", "rho", "r_squared", "p_value", "p_permutation",
                        "field_name", "roi_org", "roi", "hemi", "value_type",
                        "permutation_audit_path", "permutation_feature_index"]
+            if roi_level is not None:
+                columns.append("roi_level")
+            if roi_level == "cortex":
+                columns.append("member_regions")
             rows = []
             for index, side in enumerate(("lh", "rh")[:row_count]):
                 rows.append({
-                    "x": prefix + side + ".V1", "y": "cgi_change", "n": "016",
+                    "x": prefix + side + f".{roi_code}", "y": "cgi_change", "n": "016",
                     "rho": "-0.500000" if index == 0 else "0.10000000000000001",
                     "r_squared": "0.250000" if index == 0 else "0.010000000000000002",
                     "p_value": "1.0e-03" if index == 0 else "0.200000",
                     "p_permutation": "", "field_name": "magnE_mean",
-                    "roi_org": side + ".V1", "roi": "V1", "hemi": side.upper(),
+                    "roi_org": side + f".{roi_code}", "roi": roi_code, "hemi": side.upper(),
                     "value_type": family, "permutation_audit_path": audit_path,
                     "permutation_feature_index": str(index),
                 })
+                if roi_level is not None:
+                    rows[-1]["roi_level"] = roi_level
+                if roi_level == "cortex":
+                    rows[-1]["member_regions"] = json.dumps([f"{side}.7Pl", f"{side}.V1"])
             csv_path = directory / f"spearman_{family}.csv"
             with csv_path.open("w", newline="") as handle:
                 writer = csv.DictWriter(handle, fieldnames=columns)
@@ -135,7 +176,7 @@ def saved_run_fixture(path, *, with_significant=True):
             manifest["source_run"] = ".."
             manifest["source_n_hypotheses"] = 4
         elif with_significant:
-            manifest["significant"] = {"path": "significant", "n_hypotheses": 2}
+            manifest["significant"] = {"path": "significant", "n_hypotheses": 0 if empty_significant else 2}
         manifests[name] = manifest
         (directory / "manifest.json").write_text(json.dumps(manifest) + "\n")
     (path / "notes.txt").write_text("Retain custom run metadata unchanged.\n")
@@ -156,6 +197,7 @@ def test_loader_preserves_exact_names_and_records_lookup_provenance(tmp_path, mo
         "output_column": "roi_name", "aliases": {"7PL": "7Pl"},
         "retained_columns": MINIMAL_METADATA_COLUMNS,
         "output_columns": ["roi_name", *MINIMAL_METADATA_COLUMNS],
+        "roi_level": "parcel",
     }
     assert labels.metadata_columns == tuple(MINIMAL_METADATA_COLUMNS)
     assert labels.metadata[("V1", "L")] == LABEL_ROWS[0]
@@ -195,7 +237,7 @@ def test_annotation_keeps_types_original_columns_and_repeated_left_right_rows(tm
 
     assert len(annotated) == len(table)
     assert annotated.columns.tolist() == ["x", "roi", "roi_name", *MINIMAL_METADATA_COLUMNS,
-                                          "hemi", "rho", "n", "p_value"]
+                                          "hemi", "rho", "n", "p_value", "roi_level"]
     assert annotated["roi_name"].tolist() == ["Left V1  exact name ", "Right V1, exact name",
                                              "Left V1  exact name "]
     pd.testing.assert_frame_equal(annotated[table.columns], original)
@@ -239,7 +281,7 @@ def test_empty_annotation_retains_schema_and_fallback_position(tmp_path):
     annotated = annotate_hcp_regions(table, labels)
 
     assert annotated.empty
-    assert annotated.columns.tolist() == ["x", "roi_name", *MINIMAL_METADATA_COLUMNS, "n", "rho"]
+    assert annotated.columns.tolist() == ["x", "roi_name", *MINIMAL_METADATA_COLUMNS, "n", "rho", "roi_level"]
     pd.testing.assert_frame_equal(annotated[table.columns], table)
     with pytest.raises(ValueError, match="missing|feature"):
         annotate_hcp_regions(pd.DataFrame({"rho": [0.5]}), labels)
@@ -251,7 +293,7 @@ def test_two_argument_labels_object_remains_compatible_without_atlas_metadata():
 
     annotated = annotate_hcp_regions(table, labels)
 
-    assert annotated.columns.tolist() == ["x", "roi_name", "rho"]
+    assert annotated.columns.tolist() == ["x", "roi_name", "rho", "roi_level"]
     assert annotated["roi_name"].tolist() == ["Manual V1 name"]
     pd.testing.assert_frame_equal(annotated[table.columns], table)
 
@@ -274,7 +316,7 @@ def test_expanded_atlas_columns_refresh_from_source_without_changing_identifiers
     assert labels.provenance["retained_columns"] == ATLAS_METADATA_COLUMNS
     assert labels.provenance["output_columns"] == ["roi_name", *ATLAS_METADATA_COLUMNS]
     assert annotated.columns.tolist() == ["x", "roi", "roi_name", *ATLAS_METADATA_COLUMNS,
-                                          "roi_org", "hemi", "rho", "n", "p_value"]
+                                          "roi_org", "hemi", "rho", "n", "p_value", "roi_level"]
     assert len(annotated) == len(table)
     preserved = ["x", "roi", "roi_org", "hemi", "rho", "n", "p_value"]
     pd.testing.assert_frame_equal(annotated[preserved], original[preserved])
@@ -314,6 +356,7 @@ def test_saved_run_annotation_preserves_original_values_and_all_audit_bytes(tmp_
         manifest = json.loads((destination / relative / "manifest.json").read_text())
         assert manifest["status"] == "complete"
         assert manifest["custom_metadata"] == "keep me"
+        assert manifest["roi_level"] == "parcel"
         assert manifest["region_labels"]["sha256"] == sha256(labels_path.read_bytes()).hexdigest()
         assert manifest["region_labels"]["retained_columns"] == metadata_columns
         assert manifest["label_annotation"]["source_run"] == str(source.resolve())
@@ -323,7 +366,7 @@ def test_saved_run_annotation_preserves_original_values_and_all_audit_bytes(tmp_
             old_columns, old_rows = read_csv_strings(source / relative / name)
             columns, rows = read_csv_strings(destination / relative / name)
             assert columns == [*old_columns[:old_columns.index("roi") + 1], "roi_name", *metadata_columns,
-                               *old_columns[old_columns.index("roi") + 1:]]
+                               *old_columns[old_columns.index("roi") + 1:], "roi_level"]
             assert [{key: row[key] for key in old_columns} for row in rows] == old_rows
             assert [row["roi_name"] for row in rows] == [
                 "Left V1  exact name " if row["hemi"] == "LH" else "Right V1, exact name"
@@ -342,6 +385,225 @@ def test_saved_run_annotation_preserves_original_values_and_all_audit_bytes(tmp_
             assert (destination / relative).read_bytes() == contents
     if not with_significant:
         assert not (destination / "significant").exists()
+
+
+def test_cortex_labels_use_ids_keep_membership_and_normalize_only_approved_name(tmp_path):
+    path = write_cortex_labels(tmp_path / "cortex.csv")
+    parcel = load_hcp_region_labels(path)
+    cortex = load_hcp_region_labels(path, roi_level="cortex")
+
+    assert cortex == build_cortex_region_labels(parcel)
+    assert parcel.roi_level == "parcel"
+    assert cortex.roi_level == "cortex"
+    assert list(cortex.labels) == [("cortex_1", "L"), ("cortex_15", "L"),
+                                   ("cortex_1", "R"), ("cortex_15", "R")]
+    assert cortex.labels[("cortex_1", "L")] == "Primary_Visual_L"
+    assert cortex.labels[("cortex_15", "L")] == CORTEX_15_NAME + "_L"
+    assert cortex.metadata_columns == tuple(CORTEX_METADATA_COLUMNS)
+    first = cortex.metadata[("cortex_1", "L")]
+    assert json.loads(first["member_regions"]) == ["lh.7Pl", "lh.V1"]
+    assert json.loads(first["member_lobes"]) == ["Occ", "Par"]
+    assert first["Lobe"] == ""
+    assert first["Cortex_ID"] == "1"
+    assert json.loads(cortex.metadata[("cortex_15", "L")]["source_cortex_names"]) == sorted(
+        [CORTEX_15_NAME, CORTEX_15_SOURCE_ALIAS],
+    )
+    assert json.loads(cortex.metadata[("cortex_15", "R")]["source_cortex_names"]) == [CORTEX_15_NAME]
+    assert cortex.provenance["sha256"] == parcel.provenance["sha256"]
+    assert cortex.provenance["roi_level"] == "cortex"
+    assert cortex.provenance["key_columns"] == ["Cortex_ID", "LR"]
+    assert cortex.provenance["output_columns"] == ["roi_name", *CORTEX_METADATA_COLUMNS]
+
+
+def test_cortex_single_lobe_is_retained_and_missing_hemisphere_group_is_rejected(tmp_path):
+    rows = [row for row in cortex_label_rows() if row["region"] != "7Pl"]
+    cortex = load_hcp_region_labels(write_cortex_labels(tmp_path / "single lobe.csv", rows), roi_level="cortex")
+    assert cortex.metadata[("cortex_1", "L")]["Lobe"] == "Occ"
+    incomplete = [row for row in rows if not (row["Cortex_ID"] == "15" and row["LR"] == "R")]
+    with pytest.raises(ValueError, match="hemisphere|missing from"):
+        load_hcp_region_labels(write_cortex_labels(tmp_path / "missing right.csv", incomplete), roi_level="cortex")
+
+
+@pytest.mark.parametrize("column", ["cortex", "Cortex_ID", "Lobe"])
+def test_cortex_mode_requires_grouping_and_lobe_columns(tmp_path, column):
+    fields = [name for name in ("region", "LR", "regionLongName", "cortex", "Cortex_ID", "Lobe")
+              if name != column]
+    path = write_cortex_labels(tmp_path / "missing metadata.csv", fields=fields)
+    assert load_hcp_region_labels(path).roi_level == "parcel"
+    with pytest.raises(ValueError, match="require atlas columns"):
+        load_hcp_region_labels(path, roi_level="cortex")
+
+
+@pytest.mark.parametrize("identifier", ["", "0", "-1", "01", "1.5", "x"])
+def test_cortex_ids_must_be_canonical_positive_integer_strings(tmp_path, identifier):
+    rows = cortex_label_rows()
+    rows[0]["Cortex_ID"] = identifier
+    with pytest.raises(ValueError, match="Cortex_ID"):
+        load_hcp_region_labels(write_cortex_labels(tmp_path / "bad id.csv", rows), roi_level="cortex")
+
+
+@pytest.mark.parametrize("problem", ["within_id", "across_sides", "name_reused", "alias_other_id"])
+def test_unapproved_cortex_name_and_id_conflicts_raise(tmp_path, problem):
+    rows = cortex_label_rows()
+    if problem == "within_id":
+        rows[2]["cortex"] = "Unapproved_other_name"
+    elif problem == "across_sides":
+        rows[1]["cortex"] = "Unapproved_right_name"
+    elif problem == "name_reused":
+        rows[2]["Cortex_ID"] = "2"
+    else:
+        for row in rows:
+            if row["Cortex_ID"] == "15":
+                row["Cortex_ID"] = "16"
+    with pytest.raises(ValueError, match="conflict|multiple Cortex_ID"):
+        load_hcp_region_labels(write_cortex_labels(tmp_path / "conflict.csv", rows), roi_level="cortex")
+
+
+def test_cortex_annotation_preserves_codes_statistics_and_existing_level_position(tmp_path):
+    labels = load_hcp_region_labels(write_cortex_labels(tmp_path / "labels.csv"), roi_level="cortex")
+    table = pd.DataFrame({
+        "x": ["field_name_lh.cortex_1", "field_name_scaled_rh.cortex_15"],
+        "roi_level": ["cortex", "cortex"], "roi": ["cortex_1", "cortex_15"],
+        "roi_org": ["lh.cortex_1", "rh.cortex_15"], "hemi": ["LH", "RH"],
+        "rho": [-0.5, 0.7], "p_value": [0.01, 0.02],
+    }, index=[5, 2])
+    annotated = annotate_hcp_regions(table, labels)
+    assert annotated.columns.tolist() == ["x", "roi_level", "roi", "roi_name", *CORTEX_METADATA_COLUMNS,
+                                          "roi_org", "hemi", "rho", "p_value"]
+    assert annotated.roi_name.tolist() == ["Primary_Visual_L", CORTEX_15_NAME + "_R"]
+    pd.testing.assert_frame_equal(annotated[table.columns], table)
+    without_level = annotate_hcp_regions(table.drop(columns="roi_level"), labels)
+    assert without_level.roi_level.tolist() == ["cortex", "cortex"]
+    empty = annotate_hcp_regions(table.iloc[:0], labels)
+    assert empty.columns.tolist() == annotated.columns.tolist()
+    assert empty.empty
+
+
+@pytest.mark.parametrize("problem", ["mixed", "level_mismatch", "parcel_code", "cortex_code"])
+def test_annotation_rejects_cross_level_or_mixed_identifiers(tmp_path, problem):
+    path = write_cortex_labels(tmp_path / "labels.csv")
+    labels = load_hcp_region_labels(path, roi_level="cortex")
+    table = pd.DataFrame({"x": ["magnE_mean_lh.cortex_1"], "roi_level": ["cortex"]})
+    if problem == "mixed":
+        table = pd.DataFrame({"x": ["magnE_mean_lh.cortex_1", "magnE_mean_rh.cortex_1"],
+                              "roi_level": ["cortex", "parcel"]})
+    elif problem == "level_mismatch":
+        table["roi_level"] = "parcel"
+    elif problem == "parcel_code":
+        table["x"] = "magnE_mean_lh.V1"
+    else:
+        labels = load_hcp_region_labels(path)
+        table = table.drop(columns="roi_level")
+    with pytest.raises(ValueError):
+        annotate_hcp_regions(table, labels)
+
+
+@pytest.mark.parametrize("with_significant,empty_significant", [(False, False), (True, False), (True, True)])
+def test_saved_cortex_run_auto_selects_labels_and_preserves_numerical_audits(tmp_path, with_significant,
+                                                                         empty_significant):
+    source = saved_run_fixture(tmp_path / "cortex run", with_significant=with_significant,
+                               roi_level="cortex", empty_significant=empty_significant)
+    path = write_cortex_labels(tmp_path / "labels.csv")
+    before = tree_bytes(source)
+    destination = label_saved_hcp_run(source, region_labels_path=path)
+    assert tree_bytes(source) == before
+    for relative in [Path("."), *([Path("significant")] if with_significant else [])]:
+        manifest = json.loads((destination / relative / "manifest.json").read_text())
+        assert manifest["roi_level"] == "cortex"
+        assert manifest["region_labels"]["roi_level"] == "cortex"
+        for family in ("raw", "scaled"):
+            old_columns, old_rows = read_csv_strings(source / relative / f"spearman_{family}.csv")
+            columns, rows = read_csv_strings(destination / relative / f"spearman_{family}.csv")
+            assert set(CORTEX_METADATA_COLUMNS).issubset(columns)
+            assert [{column: row[column] for column in old_columns} for row in rows] == old_rows
+            assert all(row["roi_name"] == f"Primary_Visual_{row['hemi'][0]}" for row in rows)
+    for relative, contents in before.items():
+        if relative.suffix == ".npz":
+            assert (destination / relative).read_bytes() == contents
+
+
+def test_saved_run_rejects_mismatched_empty_significant_manifest_level(tmp_path):
+    source = saved_run_fixture(tmp_path / "run", roi_level="cortex", empty_significant=True)
+    path = write_cortex_labels(tmp_path / "labels.csv")
+    child_path = source / "significant/manifest.json"
+    child = json.loads(child_path.read_text())
+    child["roi_level"] = child["settings"]["roi_level"] = "parcel"
+    child_path.write_text(json.dumps(child))
+    output = tmp_path / "mismatched output"
+    with pytest.raises(ValueError, match="roi_level"):
+        label_saved_hcp_run(source, region_labels_path=path, output_dir=output)
+    assert not output.exists()
+
+
+def test_saved_cortex_run_rejects_lookup_reassigning_member_parcels(tmp_path):
+    source = saved_run_fixture(tmp_path / "cortex run", roi_level="cortex")
+    rows = cortex_label_rows()
+    for row in rows:
+        if row["region"] == "7Pl":
+            row["Cortex_ID"] = "15"
+            row["cortex"] = CORTEX_15_NAME
+    labels = write_cortex_labels(tmp_path / "changed membership.csv", rows)
+    output = tmp_path / "changed membership output"
+    before = tree_bytes(source)
+
+    with pytest.raises(ValueError, match="membership changed"):
+        label_saved_hcp_run(source, region_labels_path=labels, output_dir=output)
+
+    assert not output.exists()
+    assert tree_bytes(source) == before
+
+
+def test_saved_cortex_run_allows_display_name_and_lobe_changes_with_same_members(tmp_path):
+    source = saved_run_fixture(tmp_path / "cortex run", roi_level="cortex")
+    rows = cortex_label_rows()
+    for row in rows:
+        if row["Cortex_ID"] == "1":
+            row["cortex"] = "Updated_display_name"
+            row["Lobe"] = "Fr"
+    labels = write_cortex_labels(tmp_path / "changed display metadata.csv", rows)
+    before = tree_bytes(source)
+
+    destination = label_saved_hcp_run(source, region_labels_path=labels)
+
+    _, copied_rows = read_csv_strings(destination / "spearman_raw.csv")
+    assert [row["roi_name"] for row in copied_rows] == ["Updated_display_name_L", "Updated_display_name_R"]
+    assert all(row["Lobe"] == "Fr" for row in copied_rows)
+    assert tree_bytes(source) == before
+    for relative, contents in before.items():
+        if relative.suffix == ".npz":
+            assert (destination / relative).read_bytes() == contents
+
+
+@pytest.mark.parametrize("matching_hash", [True, False])
+def test_legacy_cortex_without_membership_requires_unchanged_lookup_hash(tmp_path, matching_hash):
+    source = saved_run_fixture(tmp_path / "legacy cortex run", roi_level="cortex", with_significant=False)
+    labels = write_cortex_labels(tmp_path / "labels.csv")
+    manifest_path = source / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["region_labels"] = {
+        "sha256": sha256(labels.read_bytes()).hexdigest() if matching_hash else "0" * 64,
+    }
+    for family in ("raw", "scaled"):
+        csv_path = source / f"spearman_{family}.csv"
+        columns, rows = read_csv_strings(csv_path)
+        columns.remove("member_regions")
+        for row in rows:
+            row.pop("member_regions")
+        with csv_path.open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=columns)
+            writer.writeheader()
+            writer.writerows(rows)
+        manifest["results"][family]["sha256"] = sha256(csv_path.read_bytes()).hexdigest()
+    manifest_path.write_text(json.dumps(manifest))
+    output = tmp_path / "legacy labeled output"
+    if matching_hash:
+        destination = label_saved_hcp_run(source, region_labels_path=labels, output_dir=output)
+        columns, _ = read_csv_strings(destination / "spearman_raw.csv")
+        assert "member_regions" in columns
+    else:
+        with pytest.raises(ValueError, match="membership cannot be verified"):
+            label_saved_hcp_run(source, region_labels_path=labels, output_dir=output)
+        assert not output.exists()
 
 
 def test_saved_run_unmapped_regions_fail_before_creating_destination(tmp_path):

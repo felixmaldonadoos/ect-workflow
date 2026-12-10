@@ -21,6 +21,8 @@ import stat
 
 import pandas as pd
 
+from .hcp_rois import ROI_LEVELS, resolve_roi_level, validate_roi_identifiers
+
 
 DEFAULT_REGION_LABELS_PATH = (
     Path(__file__).resolve().parents[2]
@@ -35,6 +37,13 @@ _RETAINED_COLUMNS = (
     "regionName", "regionLongName", "regionIdLabel", "LR", "region",
     "Lobe", "cortex", "regionID", "Cortex_ID",
 )
+_CORTEX_COLUMNS = (
+    "LR", "cortex", "Cortex_ID", "Lobe", "member_regions", "member_lobes",
+    "source_cortex_names",
+)
+_CORTEX_NAME_ALIASES = {
+    "15": {"Temporo-Parieto_Occipital_Junction": "Temporo-Parieto-Occipital_Junction"},
+}
 
 
 @dataclass(frozen=True)
@@ -45,6 +54,7 @@ class HCPRegionLabels:
     provenance: dict
     metadata: dict[tuple[str, str], dict[str, str]] = field(default_factory=dict)
     metadata_columns: tuple[str, ...] = ()
+    roi_level: str = "parcel"
 
 
 def _csv_strings(contents: bytes, *, context: str) -> pd.DataFrame:
@@ -70,7 +80,9 @@ def _csv_strings(contents: bytes, *, context: str) -> pd.DataFrame:
         raise ValueError(f"Cannot read CSV {context}: {error}") from error
 
 
-def load_hcp_region_labels(path: str | Path | None = None) -> HCPRegionLabels:
+def load_hcp_region_labels(
+    path: str | Path | None = None, *, roi_level: str = "parcel",
+) -> HCPRegionLabels:
     """Load exact names and available atlas annotations from a source CSV.
 
     ``HCP_REGION_LABELS_PATH`` overrides the default only when ``path`` is None.
@@ -79,6 +91,8 @@ def load_hcp_region_labels(path: str | Path | None = None) -> HCPRegionLabels:
     category, and identifier fields retain their source header order and string
     values. Coordinates and volumes are not retained.
     """
+    if not isinstance(roi_level, str) or roi_level not in ROI_LEVELS:
+        raise ValueError(f"roi_level must be parcel or cortex, got {roi_level!r}.")
     if path is None:
         path = os.environ.get("HCP_REGION_LABELS_PATH") or DEFAULT_REGION_LABELS_PATH
     if not isinstance(path, (str, Path)) or not str(path).strip():
@@ -114,7 +128,7 @@ def load_hcp_region_labels(path: str | Path | None = None) -> HCPRegionLabels:
             raise ValueError(f"Duplicate region/LR lookup key {key!r} in {source}, CSV row {row_number}.")
         labels[key] = name
         metadata[key] = record
-    return HCPRegionLabels(labels, {
+    parcel_labels = HCPRegionLabels(labels, {
         "source_path": str(source),
         "sha256": sha256(contents).hexdigest(),
         "key_columns": list(_KEY_COLUMNS),
@@ -123,7 +137,92 @@ def load_hcp_region_labels(path: str | Path | None = None) -> HCPRegionLabels:
         "aliases": REGION_ALIASES.copy(),
         "retained_columns": list(metadata_columns),
         "output_columns": [_OUTPUT_COLUMN, *metadata_columns],
+        "roi_level": "parcel",
     }, metadata, metadata_columns)
+    return build_cortex_region_labels(parcel_labels) if roi_level == "cortex" else parcel_labels
+
+
+def build_cortex_region_labels(parcel_labels: HCPRegionLabels) -> HCPRegionLabels:
+    """Group original lookup parcels by Cortex_ID and hemisphere.
+
+    Cortex identifiers are canonical positive integer strings. The approved
+    Cortex_ID 15 spelling repair affects its display name only; every original
+    source name and member parcel identifier remains in the group metadata.
+    No field values or parcel averages are consumed by this lookup builder.
+    """
+    if not isinstance(parcel_labels, HCPRegionLabels) or parcel_labels.roi_level != "parcel":
+        raise ValueError("Cortex labels must be built from parcel-level HCPRegionLabels.")
+    required = {"region", "LR", "cortex", "Cortex_ID", "Lobe"}
+    missing_columns = required - set(parcel_labels.metadata_columns)
+    if missing_columns:
+        raise ValueError(f"Cortex labels require atlas columns: {sorted(missing_columns)!r}")
+    groups = {}
+    id_names = {}
+    name_ids = {}
+    for key in parcel_labels.labels:
+        region, side = key
+        prefix = "lh" if side == "L" else "rh" if side == "R" else None
+        if prefix is None:
+            raise ValueError(f"Invalid parcel lookup hemisphere: {key!r}.")
+        validate_roi_identifiers([f"{prefix}.{region}"], "parcel")
+        record = parcel_labels.metadata.get(key)
+        if not isinstance(record, dict) or not required.issubset(record):
+            raise ValueError(f"Parcel lookup {key!r} is missing cortex metadata columns.")
+        if record["region"] != region or record["LR"] != side:
+            raise ValueError(f"Parcel lookup key {key!r} conflicts with its region/LR metadata.")
+        cortex_id, source_name, lobe = (record[column] for column in ("Cortex_ID", "cortex", "Lobe"))
+        if not isinstance(cortex_id, str) or re.fullmatch(r"[1-9][0-9]*", cortex_id) is None:
+            raise ValueError(f"Parcel {key!r}: Cortex_ID must be a canonical positive integer string.")
+        if any(not isinstance(value, str) or not value.strip() for value in (source_name, lobe)):
+            raise ValueError(f"Parcel {key!r}: cortex and Lobe must be nonblank strings.")
+        name = _CORTEX_NAME_ALIASES.get(cortex_id, {}).get(source_name, source_name)
+        if cortex_id in id_names and id_names[cortex_id] != name:
+            raise ValueError(
+                f"Cortex_ID {cortex_id!r} has conflicting cortex names across parcels/hemispheres: "
+                f"{id_names[cortex_id]!r}, {source_name!r}."
+            )
+        if name in name_ids and name_ids[name] != cortex_id:
+            raise ValueError(f"Cortex name {name!r} is assigned to multiple Cortex_ID values.")
+        id_names[cortex_id] = name
+        name_ids[name] = cortex_id
+        group = groups.setdefault((cortex_id, side), {"regions": [], "lobes": set(), "names": set()})
+        group["regions"].append(f"{prefix}.{region}")
+        group["lobes"].add(lobe)
+        group["names"].add(source_name)
+    if not groups:
+        raise ValueError("Cannot build cortex labels from an empty parcel lookup.")
+    hemisphere_ids = {side: {cortex_id for cortex_id, hemisphere in groups if hemisphere == side}
+                      for side in ("L", "R")}
+    if hemisphere_ids["L"] != hemisphere_ids["R"]:
+        raise ValueError(
+            "Cortex_ID groups must match across hemispheres; "
+            f"missing from L={sorted(hemisphere_ids['R'] - hemisphere_ids['L'], key=int)!r}, "
+            f"missing from R={sorted(hemisphere_ids['L'] - hemisphere_ids['R'], key=int)!r}."
+        )
+    names = {}
+    metadata = {}
+    for (cortex_id, side), group in sorted(groups.items(), key=lambda item: (item[0][1], int(item[0][0]))):
+        key = (f"cortex_{cortex_id}", side)
+        cortex = id_names[cortex_id]
+        lobes = sorted(group["lobes"])
+        names[key] = f"{cortex}_{side}"
+        metadata[key] = {
+            "LR": side, "cortex": cortex, "Cortex_ID": cortex_id,
+            "Lobe": lobes[0] if len(lobes) == 1 else "",
+            "member_regions": json.dumps(sorted(group["regions"]), ensure_ascii=False),
+            "member_lobes": json.dumps(lobes, ensure_ascii=False),
+            "source_cortex_names": json.dumps(sorted(group["names"]), ensure_ascii=False),
+        }
+    provenance = {
+        **parcel_labels.provenance,
+        "roi_level": "cortex", "source_roi_level": "parcel",
+        "key_columns": ["Cortex_ID", "LR"], "source_column": "cortex",
+        "roi_name_rule": "cortex + '_' + LR",
+        "cortex_name_aliases": {key: value.copy() for key, value in _CORTEX_NAME_ALIASES.items()},
+        "retained_columns": list(_CORTEX_COLUMNS),
+        "output_columns": [_OUTPUT_COLUMN, *_CORTEX_COLUMNS],
+    }
+    return HCPRegionLabels(names, provenance, metadata, _CORTEX_COLUMNS, "cortex")
 
 
 def annotate_hcp_regions(results: pd.DataFrame, labels: HCPRegionLabels) -> pd.DataFrame:
@@ -144,9 +243,15 @@ def annotate_hcp_regions(results: pd.DataFrame, labels: HCPRegionLabels) -> pd.D
         raise ValueError("Result table contains duplicate column names.")
     if "x" not in results:
         raise ValueError("Result table is missing authoritative feature column 'x'.")
+    if not isinstance(labels.roi_level, str) or labels.roi_level not in ROI_LEVELS:
+        raise ValueError(f"Invalid label roi_level: {labels.roi_level!r}.")
+    level = resolve_roi_level(results, default=labels.roi_level)
+    if level != labels.roi_level:
+        raise ValueError(f"Result roi_level={level!r} conflicts with label roi_level={labels.roi_level!r}.")
     metadata_columns = tuple(labels.metadata_columns)
+    allowed_metadata = _CORTEX_COLUMNS if level == "cortex" else _RETAINED_COLUMNS
     if (len(metadata_columns) != len(set(metadata_columns))
-            or any(column not in _RETAINED_COLUMNS for column in metadata_columns)):
+            or any(column not in allowed_metadata for column in metadata_columns)):
         raise ValueError("Atlas metadata columns must be unique approved name/category/identifier fields.")
     names = []
     atlas_values = {column: [] for column in metadata_columns}
@@ -159,6 +264,7 @@ def annotate_hcp_regions(results: pd.DataFrame, labels: HCPRegionLabels) -> pd.D
                 f"Feature {feature!r} at CSV row {position} must end in _lh.CODE or _rh.CODE."
             )
         hemisphere, code = match.groups()
+        validate_roi_identifiers([f"{hemisphere}.{code}"], level)
         expected = {"roi_org": f"{hemisphere}.{code}", "roi": code, "hemi": hemisphere.upper()}
         for column, value in expected.items():
             if column in row and (not isinstance(row[column], str) or row[column] != value):
@@ -168,14 +274,14 @@ def annotate_hcp_regions(results: pd.DataFrame, labels: HCPRegionLabels) -> pd.D
                 )
         side = "L" if hemisphere == "lh" else "R"
         key = (code, side)
-        if key not in labels.labels and code in REGION_ALIASES:
+        if level == "parcel" and key not in labels.labels and code in REGION_ALIASES:
             key = (REGION_ALIASES[code], side)
         if key not in labels.labels:
             missing.append({"x": feature, "region": code, "LR": side})
             continue
         name = labels.labels[key]
         if not isinstance(name, str) or not name.strip():
-            raise ValueError(f"Lookup key {key!r} has a blank or invalid regionLongName.")
+            raise ValueError(f"Lookup key {key!r} has a blank or invalid roi_name.")
         names.append(name)
         if metadata_columns:
             record = labels.metadata.get(key)
@@ -186,7 +292,7 @@ def annotate_hcp_regions(results: pd.DataFrame, labels: HCPRegionLabels) -> pd.D
                     raise ValueError(f"Lookup key {key!r} requires string atlas metadata {column!r}.")
                 atlas_values[column].append(record[column])
     if missing:
-        raise ValueError(f"No regionLongName lookup matches for result features: {missing!r}")
+        raise ValueError(f"No {level} ROI label lookup matches for result features: {missing!r}")
     annotated = results.copy(deep=True)
     for column in (_OUTPUT_COLUMN, *metadata_columns):
         if column in annotated:
@@ -196,6 +302,8 @@ def annotate_hcp_regions(results: pd.DataFrame, labels: HCPRegionLabels) -> pd.D
     annotated.insert(position, _OUTPUT_COLUMN, names)
     for offset, column in enumerate(metadata_columns, start=1):
         annotated.insert(position + offset, column, atlas_values[column])
+    if "roi_level" not in annotated:
+        annotated["roi_level"] = level
     return annotated
 
 
@@ -261,6 +369,70 @@ def _manifest(source: Path, relative: Path, source_files: set[Path]):
     return manifest, sha256(contents).hexdigest()
 
 
+def _manifest_roi_level(manifest: dict, *, context: str) -> str:
+    level = manifest.get("roi_level", "parcel")
+    if not isinstance(level, str) or level not in ROI_LEVELS:
+        raise ValueError(f"Invalid roi_level in {context}: {level!r}.")
+    settings = manifest.get("settings", {})
+    if isinstance(settings, dict) and "roi_level" in settings and settings["roi_level"] != level:
+        raise ValueError(f"Manifest and settings roi_level conflict in {context}.")
+    return level
+
+
+def _saved_cortex_membership(table: pd.DataFrame, annotated: pd.DataFrame,
+                             labels: HCPRegionLabels, manifest: dict) -> None:
+    """Prevent a relabeling copy from redefining an already computed cortex ROI."""
+    if table.empty:
+        return
+    if "member_regions" not in table:
+        original_labels = manifest.get("region_labels", {})
+        if (not isinstance(original_labels, dict)
+                or original_labels.get("sha256") != labels.provenance["sha256"]):
+            raise ValueError(
+                "Saved cortex results lack member_regions and their original lookup hash "
+                "does not match; cortex membership cannot be verified."
+            )
+        return
+    known_members = {
+        member for record in labels.metadata.values()
+        for member in json.loads(record["member_regions"])
+    }
+
+    def member_set(value, feature):
+        try:
+            members = json.loads(value)
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"Invalid saved cortex member_regions JSON for {feature!r}.") from error
+        if not isinstance(members, list) or not members:
+            raise ValueError(f"Cortex member_regions must be a nonempty list for {feature!r}.")
+        validate_roi_identifiers(members, "parcel")
+        canonical = []
+        for member in members:
+            if member not in known_members:
+                hemisphere, code = member.split(".", 1)
+                if code in REGION_ALIASES:
+                    alias = f"{hemisphere}.{REGION_ALIASES[code]}"
+                    if alias in known_members:
+                        member = alias
+            canonical.append(member)
+        if len(canonical) != len(set(canonical)):
+            raise ValueError(f"Duplicate cortex member_regions for {feature!r}.")
+        return frozenset(canonical)
+
+    for feature, old_value, new_value in zip(
+        table["x"], table["member_regions"], annotated["member_regions"],
+    ):
+        old_members = member_set(old_value, feature)
+        new_members = member_set(new_value, feature)
+        if old_members != new_members:
+            raise ValueError(
+                f"Saved cortex membership changed for {feature!r}; "
+                f"removed={sorted(old_members - new_members)!r}, "
+                f"added={sorted(new_members - old_members)!r}. "
+                "Relabeling cannot change the parcels used to compute a cortex value."
+            )
+
+
 def _new_destination(source: Path, output_dir: str | Path | None) -> Path:
     if output_dir is None:
         destination = source.with_name(source.name + "_labeled")
@@ -308,12 +480,15 @@ def label_saved_hcp_run(
     root_relative = Path("manifest.json")
     significant_relative = Path("significant") / "manifest.json"
     root, root_hash = _manifest(source, root_relative, source_files)
+    roi_level = _manifest_roi_level(root, context=str(root_relative))
     manifest_specs = [(root_relative, root, root_hash)]
     if Path("significant") in source_files:
         raise ValueError("The saved run's significant mirror must be a directory.")
     has_significant = Path("significant") in directories
     if has_significant:
         significant, significant_hash = _manifest(source, significant_relative, source_files)
+        if _manifest_roi_level(significant, context=str(significant_relative)) != roi_level:
+            raise ValueError("Root and significant manifests declare different roi_level values.")
         if set(root["results"]) != set(significant["results"]):
             raise ValueError("Root and significant manifests declare different result value families.")
         manifest_specs.append((significant_relative, significant, significant_hash))
@@ -325,7 +500,7 @@ def label_saved_hcp_run(
             link.get("path"), context="significant mirror",
         ) != Path("significant"):
             raise ValueError("Root significant mirror must point to the contained significant/ directory.")
-    labels = load_hcp_region_labels(region_labels_path)
+    labels = load_hcp_region_labels(region_labels_path, roi_level=roi_level)
     annotated_files = {}
     prepared_manifests = []
     for manifest_relative, manifest, original_hash in manifest_specs:
@@ -335,6 +510,8 @@ def label_saved_hcp_run(
         for group_number, group in enumerate(groups):
             if not isinstance(group, dict):
                 raise ValueError(f"Invalid saved audit group {group_number} in {manifest_relative}.")
+            if "roi_level" in group and group["roi_level"] != roi_level:
+                raise ValueError(f"Saved audit group {group_number} has a conflicting roi_level in {manifest_relative}.")
             if "audit_path" in group:
                 _validate_audit_reference(
                     group["audit_path"], manifest_relative=manifest_relative,
@@ -368,6 +545,8 @@ def label_saved_hcp_run(
                 raise ValueError(f"Saved result row count does not match its manifest: {source / relative}")
             try:
                 annotated = annotate_hcp_regions(table, labels)
+                if roi_level == "cortex":
+                    _saved_cortex_membership(table, annotated, labels, manifest)
             except (TypeError, ValueError) as error:
                 raise ValueError(f"Cannot annotate {source / relative}: {error}") from error
             output_contents = annotated.to_csv(index=False).encode("utf-8")
@@ -379,6 +558,7 @@ def label_saved_hcp_run(
         if isinstance(total, bool) or not isinstance(total, int) or total != result_count:
             raise ValueError(f"Total saved result count does not match manifest: {source / manifest_relative}")
         manifest["region_labels"] = labels.provenance.copy()
+        manifest["roi_level"] = roi_level
         manifest["label_annotation"] = {
             "source_run": str(source), "source_manifest_sha256": original_hash,
         }

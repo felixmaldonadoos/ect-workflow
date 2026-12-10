@@ -29,6 +29,9 @@ py-modules = ["analysis_paths", "simnibs_parcel_pca"]
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+simnibs_parcel_analysis = ["report_template.html"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "cli", "runners/analysis/legacy", "tests"]

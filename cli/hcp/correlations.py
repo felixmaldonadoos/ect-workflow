@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Correlate HCP parcel values and outcomes within each simulation configuration."""
+"""Correlate HCP parcel or cortex values within each simulation configuration."""
 
 from __future__ import annotations
 
@@ -18,7 +18,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
         "--master-path", type=Path, required=True,
-        help="Prepared HCP clinical master CSV; clinical joins are not reconstructed.",
+        help=("Prepared HCP parcel or cortex clinical master CSV; roi_level is "
+              "read from the table and clinical joins are not reconstructed."),
     )
     parser.add_argument(
         "--field-name", default="magnE_mean",
@@ -31,7 +32,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--region-labels", type=Path,
         help=(
-            "HCP region-name CSV; default uses HCP_REGION_LABELS_PATH or the "
+            "HCP parcel names and cortex-group metadata CSV; default uses HCP_REGION_LABELS_PATH or the "
             "bundled HCP-MMP1_UniqueRegionList.csv."
         ),
     )
