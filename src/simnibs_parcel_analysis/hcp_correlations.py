@@ -87,7 +87,7 @@ def _select_features(master, field_name, families):
             if not isinstance(column, str) or not column.startswith(prefix):
                 continue
             label = column[len(prefix):]
-            if not label.startswith(("lh.", "rh.")):
+            if not label.startswith(("lh.", "rh.", "lr.")):
                 continue
             if not label[3:]:
                 raise ValueError(f"Invalid parcel identifier in feature {column!r}.")
@@ -130,7 +130,7 @@ def _prepare_master(master, field_name, outcome, values, *, all_datasets=False):
         for prefix in (f"{field_name}_scaled_", f"{field_name}_"):
             if isinstance(column, str) and column.startswith(prefix):
                 label = column[len(prefix):]
-                if label.startswith(("lh.", "rh.")):
+                if label.startswith(("lh.", "rh.", "lr.")):
                     validate_roi_identifiers([label], roi_level)
                     break
     identity = [*CONFIGURATION_COLUMNS, *SERIES_COLUMNS]

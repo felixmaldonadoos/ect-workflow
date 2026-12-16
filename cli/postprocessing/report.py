@@ -17,8 +17,10 @@ configure_imports()
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--spearman-run", type=Path, help="Saved Spearman batch directory or single analysis directory.")
-    parser.add_argument("--lmm-run", type=Path, help="Saved LMM batch directory or single analysis directory.")
+    parser.add_argument("--spearman-run", type=Path, action="append",
+                        help="Saved Spearman batch or analysis directory; repeat to combine runs.")
+    parser.add_argument("--lmm-run", type=Path, action="append",
+                        help="Saved LMM batch or analysis directory; repeat to combine runs.")
     parser.add_argument("--output-dir", type=Path, help="Fresh output directory; existing paths are never overwritten.")
     parser.add_argument("--alpha", type=float, default=.05, help="Ordinary p-value significance cutoff (default: 0.05).")
     parser.add_argument("--fdr-method", choices=("none", "bh", "by"), default="none",
@@ -32,14 +34,21 @@ def main(argv=None):
     if not args.spearman_run and not args.lmm_run:
         parser.error("Supply at least one of --spearman-run or --lmm-run.")
     if args.output_dir is None:
-        root = (args.spearman_run or args.lmm_run).expanduser().resolve()
+        root = (args.spearman_run or args.lmm_run)[0].expanduser().resolve()
         # Batch outputs live under <analysis-root>/<analysis-type>/<batch>.
         base = root.parent.parent if root.name.startswith(("spearman_", "lmm_")) else root.parent
         stamp = datetime.now(ZoneInfo("America/Chicago")).strftime("%Y%m%d_%H%M%S_%f")
         args.output_dir = base / "reports" / f"report_{stamp}"
     try:
         from simnibs_parcel_analysis.analysis_report import build_report
-        manifest = build_report(args.spearman_run, args.lmm_run, args.output_dir,
+        # Keep the original single-path API for existing callers and integrations.
+        spearman_runs = args.spearman_run
+        lmm_runs = args.lmm_run
+        if spearman_runs and len(spearman_runs) == 1:
+            spearman_runs = spearman_runs[0]
+        if lmm_runs and len(lmm_runs) == 1:
+            lmm_runs = lmm_runs[0]
+        manifest = build_report(spearman_runs, lmm_runs, args.output_dir,
                                 alpha=args.alpha, fdr_method=args.fdr_method, title=args.title,
                                 pdf=args.pdf, pdf_terms=args.pdf_terms)
     except (OSError, ValueError, KeyError, TypeError, ImportError) as error:

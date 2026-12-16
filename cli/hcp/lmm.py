@@ -23,9 +23,16 @@ def parse_args(argv=None):
     prepare.add_argument("--master-path", type=Path, required=True,
                          help="Existing HCP postprocessing clinical master CSV; clinical joins are preserved")
     prepare.add_argument("--field-name", default="magnE_mean")
+    prepare.add_argument("--atlas", help="Atlas label for standalone report discovery")
+    prepare.add_argument("--link-function", choices=("identity", "log"), default="identity")
+    prepare.add_argument("--model-comparison", choices=("none", "auto"), default="none",
+                         help="Optional nested partial F or nonnested bidirectional J comparison for identity/fixed fits")
     prepare.add_argument("--sex-effect", choices=["fixed", "random", "both"], default="both")
     prepare.add_argument("--formula", help="Exact full fixed-effects Patsy formula; pair with --null-formula")
-    prepare.add_argument("--null-formula", help="Matching nested fixed-effects formula without E predictors")
+    prepare.add_argument("--null-formula", help="Matching null/reference fixed-effects formula; may be nonnested")
+    for sex in ("fixed", "random"):
+        prepare.add_argument(f"--{sex}-formula", help=f"Exact full formula for {sex} sex; overrides --formula")
+        prepare.add_argument(f"--{sex}-null-formula", help=f"Matching null formula for {sex} sex")
     prepare.add_argument("--baseline", dest="include_baseline", action=argparse.BooleanOptionalAction,
                          default=True, help="Include baseline CGI in the preset formulas (cgi_start)")
     prepare.add_argument("--ef-interaction", dest="include_ef_interaction", action=argparse.BooleanOptionalAction,
@@ -34,6 +41,8 @@ def parse_args(argv=None):
                          help="Add age*C(sex) to both preset full and null formulas")
     prepare.add_argument("--all-datasets", action="store_true", help="Pool datasets within each simulation configuration")
     prepare.add_argument("--features", nargs="+", help="Complete parcel IDs, for example lh.V1 rh.V1")
+    prepare.add_argument("--missing", choices=("error", "per-feature"), default="error",
+                         help="Reject missing E values, or use ROI-specific observed courses with matching nulls")
     prepare.add_argument("--analysis-name", required=True, help="Fresh run name under RESULTS_DIR/lmm/")
     prepare.add_argument("--prepare-only", action="store_true", help="Export designs without any fitting or jobs")
     prepare.add_argument("--dry-run", action="store_true", help="Validate and print the plan as JSON without writes or fitting")
@@ -44,8 +53,10 @@ def parse_args(argv=None):
     finalize.add_argument("--analysis-name", required=True)
     args = parser.parse_args(argv)
     if args.command == "prepare":
-        if bool(args.formula) != bool(args.null_formula):
-            parser.error("--formula and --null-formula must be supplied together")
+        for prefix in ("", "fixed_", "random_"):
+            if (getattr(args, prefix + "formula") is None) != (getattr(args, prefix + "null_formula") is None):
+                option = prefix.replace("_", "-")
+                parser.error(f"--{option}formula and --{option}null-formula must be supplied together")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.field_name):
             parser.error("--field-name requires a nonempty field identifier")
         if args.features and (len(set(args.features)) != len(args.features)

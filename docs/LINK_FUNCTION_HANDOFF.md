@@ -1,14 +1,52 @@
 # Handoff: add `link_function` to regression runs and reports
 
-Prepared: **2026-12-10**, America/Chicago. This document describes future work;
-the link-function extension has **not** been implemented by this handoff task.
+Prepared: **2026-12-10**, America/Chicago. The original handoff described future
+work. The extension is implemented in the current checkout; the decisions
+below are settled. Historical result directories and runtime snapshots remain
+read-only inputs to compatibility review.
+
+**2026-12-11 correction:** the single-job `run_lmm.sh` now supports explicit
+fixed/random full/null override pairs and validates random designs before any
+batch output is created. Custom formulas stay literal; a fixed design spanning
+all sex-category intercepts is rejected for random sex. The affected saved
+run used `C(sex)` in both sex treatments, plus the random-sex variance component;
+it was not driven by the experiment JSON. New manifests save authoritative
+`formula_options_by_sex` and shared cohort settings, preserving legacy fallback.
+
+Gaussian/log backend version **2** adds a separately verified exact-zero-variance
+candidate with regular Newton polishing, keeping the same score/integration
+tolerances, nominal random parameter count, and unavailable boundary Wald
+inference. Raw optimizer success and validated convergence are separate saved
+diagnostics. Identity numerical methods and historical identities are preserved.
+The unchanged report command reads old/new runs, resolves sex-specific formulas,
+and separates unavailable inference by convergence status. See the
+[runner examples](../runners/analysis/lmm_cgi_change_qoi/README.md) for the four
+formula environment variables and submission command.
+
+Correction validation: 98 core/workflow tests plus 32 subtests, 24 numerical
+tests, 76 report tests including 14 JavaScript interaction cases, 88 launcher
+tests, and 147 additional formula/identity compatibility tests passed. The
+two real synthetic integration cases cover the legacy CLI and `run_lmm.sh`
+with explicit sex pairs, frozen identity/log fits, and HTML/CSV/PDF generation
+through the unchanged report command. No production jobs or historical-result
+writes were used.
+
+Implementation validation: **435 targeted tests passed across the validation
+runs, plus 237 subtests**, including 10 production-JavaScript filter cases.
+The final 75-test affected-suite run passed with a real frozen identity/log ×
+fixed/random CLI workflow feeding the unchanged HTML/CSV/PDF report command.
+All-failed analyses also generate reports with failed fits visible and empty,
+headered coefficient exports. Legacy blank coefficient exports remain readable.
+No production jobs, master regeneration, or historical-result edits were used.
+See the runner README for the 35-course synthetic runtime benchmark and
+allocation guidance; scheduler defaults are unchanged.
 
 Repository: `/gpfs/projects/p32903/Alex2/ect-workflow`, also accessible as
 `/projects/p32903/Alex2/ect-workflow`. Inspect the current checkout before editing:
 many existing changes and essential new files are uncommitted/untracked. Preserve
 them; do not reset the checkout or treat untracked workflow files as disposable.
 
-## 1. User request and decisions still needed
+## 1. User request and settled decisions
 
 The user wants an additional regression configuration parameter,
 **`link_function`**, retaining the current method and extending it with a
@@ -17,14 +55,23 @@ The user wants an additional regression configuration parameter,
 must be reviewable in the existing HTML report. Preserve its PDF/CSV exports
 as well. The requested link is settled; do not substitute logit or another link.
 
-Before selecting the new numerical model, establish the remaining choices:
+The user approved these choices on 2026-12-10:
 
-1. Whether the log-link response family remains Gaussian. Do not silently
-   switch to Gamma, Poisson, or another family just because the link is log.
-2. Whether the log link must support both existing sex treatments or only the
-   fixed-sex GLM case initially.
-3. The estimation backend and inference convention for any nonidentity mixed
-   model. These are scientific model choices, not interchangeable API options.
+1. Retain **Gaussian** responses for both links. CGI change is a bounded score
+   with genuine zeros and possible worsening, not an intrinsically positive
+   continuous response. At baseline `s`, its support is `[s-7, s-1]`; globally
+   it is -6–6. Gaussian fitting remains a working approximation to that support.
+2. Support **both fixed-sex and random-sex** log models immediately.
+3. Use a **Python-only NumPy/SciPy** log backend, named
+   `scipy_gaussian_log_ml`, with serial globally mode-split adaptive marginal
+   likelihood integration for random sex. No R dependency or Bayesian/PQL
+   substitution. Use ML and observed-information normal-Wald coefficient
+   inference where valid; boundary random variance retains verified likelihood
+   and provisional AIC while coefficient inference is unavailable.
+
+The saved review cohort has 35 courses, five genuine zeros, and changes from
+0 to 5. These are observations, not a restriction on future supported data.
+Prediction-bound diagnostics warn without clipping or altering outcomes.
 
 The current/default link should be resolved explicitly as **`identity`**.
 Calling existing commands without the new option must retain the current
@@ -133,16 +180,16 @@ link; it concerns where parallelism is introduced.
 
 ## 4. Run architecture, identity, and matching nulls
 
-**Suggested minimal design:** one resolved `link_function` per independently
+**Implemented design:** one resolved `link_function` per independently
 named model run. Keep identity names/paths unchanged by default; give additional
 variants distinct names with single underscores, for example
-`hcp_parcel_mean_log`. A proposed runner-level setting
-`LINK_FUNCTIONS="identity log"` can request both methods using the same source
-masters. A proposed per-run CLI option is `--link-function identity|log`.
+`hcp_parcel_mean_log`. The runner-level setting
+`LINK_FUNCTIONS="identity log"` requests both methods using the same source
+masters. The per-run CLI option is `--link-function identity|log`.
 
-This is a recommendation, not an already implemented interface. A multi-link
-analysis under one directory is possible, but requires more storage/identity
-changes than a scalar per-run option.
+One link per run keeps fit/null paths isolated. `analyses.tsv` records fitted
+variants separately from the unchanged source-master registry. Optional
+`--atlas` preserves explicit atlas provenance for standalone report discovery.
 
 ### Do not duplicate clinical master registry rows
 
@@ -333,6 +380,9 @@ tests/test_analysis_report.py
 tests/test_analysis_report_pdf.py
 tests/test_report_filters.js
 tests/test_report_filters.py
+tests/test_gaussian_log.py
+tests/test_series_models_link_function.py
+tests/test_link_report_integration.py
 ```
 
 The last report-focused check before this handoff was **32 passing pytest
@@ -353,7 +403,9 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
   tests/test_hcp_lmm_launcher.py tests/test_lmm_master_runner.py \
   tests/test_master_registry.py tests/test_master_registry_runners.py \
   tests/test_analysis_report.py tests/test_analysis_report_pdf.py \
-  tests/test_report_filters.py
+  tests/test_report_filters.py \
+  tests/test_gaussian_log.py tests/test_series_models_link_function.py \
+  tests/test_link_report_integration.py
 ```
 
 Run from the repository root; inspect changed call sites and add focused new
@@ -378,10 +430,12 @@ Saved runs:
 Last shared HTML/PDF report directory:
 
 ```text
-/projects/p32903/Alex2/results/analysis/reports/report_20261209_123544_029388
+/projects/p32903/Alex2/results/analysis/reports/report_20261209_124858_995095
 ```
 
-Check that paths still exist; the user can remove or replace earlier reports.
+This extant report contains HTML/CSV; PDF was disabled. The earlier
+`report_20261209_123544_029388` directory no longer exists. Check that paths
+still exist; the user can remove or replace earlier reports.
 These data are useful for read-only compatibility checks. Both analyses use
 the same nine source masters. The reviewed run has 35 treatment courses from
 26 people per configuration, 32,760 Spearman rows, and 32,760 regression fits.
@@ -403,14 +457,12 @@ Further context:
 - [ROI summary methods](ROI_STATISTICS.md)
 - [Main LMM launcher settings](../runners/analysis/lmm_cgi_change_qoi/README.md)
 
-## 8. Suggested opening instruction for the next agent
+## 8. Suggested opening instruction for subsequent review
 
-> Read `docs/LINK_FUNCTION_HANDOFF.md` and inspect the current checkout. Add
-> `link_function` as an explicit regression setting, preserving the existing
-> Gaussian/identity implementation as the default and adding the user-requested
-> log link. Confirm the response family and mixed-model support scope before
-> choosing a backend. Support separately identifiable identity and log-link analyses from the same masters,
-> with correct nulls/provenance and compatible HTML, CSV, and PDF reporting.
-> Preserve outer-runner parallelism and the recently fixed live Run inventory
-> filters. Implement focused compatibility, numerical, and report tests without
-> modifying historical results or rebuilding masters.
+> Read `docs/LINK_FUNCTION_HANDOFF.md` and inspect the current checkout. Review
+> the Gaussian identity/log implementation for both sex treatments and its
+> Python-only adaptive marginal-ML backend. Verify separately identifiable
+> runs, matching nulls, frozen settings, numerical diagnostics, and HTML/CSV/PDF
+> compatibility. Preserve the historical identity fitting path, outer-runner
+> parallelism, and live Run inventory filters. Use synthetic fixtures and saved
+> outputs; do not modify historical results or rebuild masters.

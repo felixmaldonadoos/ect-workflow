@@ -156,15 +156,25 @@ def test_prepare_normalizes_course_keys_and_keeps_electrodes_as_provenance(tmp_p
     assert prepared.field_name == "magnE_mean"
     assert len(prepared.courses) == 5
     assert prepared.courses.series_num.tolist()[:3] == [1, 2, 1]
-    assert len(prepared.summary) == 3
-    main = prepared.summary.loc[
-        prepared.summary.dataset_root.eq("original") & prepared.summary.step.eq("step_0")
-    ].iloc[0]
-    assert (main.n_courses, main.n_patients, main.n_unique_meshes) == (3, 2, 2)
+    assert len(prepared.summary) == 2
+    assert set(prepared.summary.mesh_path) == {"population_fsavg.msh"}
+    assert set(prepared.summary.dataset_root) == {"all_datasets"}
+    assert set(prepared.summary.dataset_mode) == {"pooled"}
+    main = prepared.summary.loc[prepared.summary.step.eq("step_0")].iloc[0]
+    assert main.mean_field == "asf_5_skin_double_step_0_80_mean"
+    assert main.std_field == "asf_5_skin_double_step_0_80_std"
+    assert (main.n_courses, main.n_patients, main.n_unique_meshes) == (4, 3, 2)
+    assert json.loads(main.source_dataset_roots) == ["original", "synthsr"]
+    assert json.loads(main.source_dataset_counts) == {
+        "original": {"n_courses": 3, "n_patients": 2, "n_unique_meshes": 2},
+        "synthsr": {"n_courses": 1, "n_patients": 1, "n_unique_meshes": 1},
+    }
     members = prepared.courses.loc[prepared.courses.group_id.eq(main.group_id)]
-    assert set(members.simulation_electrode_placement) == {"BL", "BT", "RUL"}
-    assert len(members) == 3
-    assert pd.to_numeric(members.session_num).tolist() == [2, 2, 2]
+    original_members = members.loc[members.dataset_root.eq("original")]
+    assert set(original_members.simulation_electrode_placement) == {"BL", "BT", "RUL"}
+    assert set(members.dataset_root) == {"original", "synthsr"}
+    assert len(members) == 4
+    assert pd.to_numeric(original_members.session_num).tolist() == [2, 2, 2]
     representative = prepared.courses.loc[prepared.courses.person_id.eq("person-C")]
     assert pd.to_numeric(representative.session_num).tolist() == [3]
 
@@ -183,15 +193,40 @@ def test_duplicate_course_configuration_fails_after_series_normalization(tmp_pat
         prepare_population_master(source)
 
 
+def test_same_course_in_different_datasets_fails_after_pooling(tmp_path):
+    first, second = mesh_file(tmp_path), mesh_file(tmp_path, "second")
+    source = save_master(tmp_path, [
+        row(first, series="1", dataset_root="original"),
+        row(second, series="1.0", dataset_root="synthsr"),
+    ])
+    with pytest.raises(ValueError, match="Duplicate acute course"):
+        prepare_population_master(source)
+
+
 def test_same_course_in_different_configurations_is_valid(tmp_path):
     path = mesh_file(tmp_path)
     source = save_master(tmp_path, [
         row(path), row(path, threshold="90"), row(path, model_type_dir="skin_single"),
-        row(path, asf="asf_10"),
+        row(path, asf="asf_10"), row(path, step="step_9"),
     ])
     prepared = prepare_population_master(source)
-    assert len(prepared.summary) == 4
-    assert prepared.summary.n_courses.tolist() == [1, 1, 1, 1]
+    assert len(prepared.summary) == 5
+    assert prepared.summary.n_courses.tolist() == [1, 1, 1, 1, 1]
+    assert set(prepared.summary.dataset_root) == {"all_datasets"}
+    assert all(json.loads(value) == ["original"]
+               for value in prepared.summary.source_dataset_roots)
+    assert set(prepared.summary.mesh_path) == {"population_fsavg.msh"}
+    assert prepared.summary.mean_field.nunique() == prepared.summary.std_field.nunique() == 5
+
+
+def test_configuration_names_that_collide_fail_during_preparation(tmp_path):
+    path = mesh_file(tmp_path)
+    source = save_master(tmp_path, [
+        row(path, asf="asf_5", model_type_dir="skin_double"),
+        row(path, asf="asf", model_type_dir="5_skin_double"),
+    ])
+    with pytest.raises(ValueError, match=r"(?i)(colli|duplicate.*field)"):
+        prepare_population_master(source)
 
 
 def test_missing_mesh_and_no_requested_field_fail(tmp_path):
@@ -203,12 +238,19 @@ def test_missing_mesh_and_no_requested_field_fail(tmp_path):
         prepare_population_master(source)
 
 
-@pytest.mark.parametrize("column", ["person_id", "asf", "full_file_path", "step"])
+@pytest.mark.parametrize("column", ["person_id", "asf", "full_file_path", "step", "dataset_root"])
 def test_missing_required_identifiers_fail(tmp_path, column):
     record = row(mesh_file(tmp_path))
     record.pop(column)
     source = save_master(tmp_path, [record])
     with pytest.raises((KeyError, ValueError)):
+        prepare_population_master(source)
+
+
+@pytest.mark.parametrize("dataset_root", ["", " original", "original "])
+def test_missing_or_padded_dataset_root_fails_even_when_pooled(tmp_path, dataset_root):
+    source = save_master(tmp_path, [row(mesh_file(tmp_path), dataset_root=dataset_root)])
+    with pytest.raises(ValueError, match="dataset_root"):
         prepare_population_master(source)
 
 
@@ -279,7 +321,8 @@ def test_run_writes_course_membership_both_maps_and_complete_manifest(tmp_path, 
     source = save_master(tmp_path, [
         row(first, series=1, simulation_electrode_placement="BL", ef_sf=100),
         row(first, series=2, simulation_electrode_placement="BT", ef_sf=500),
-        row(second, person="person-B", series=1, simulation_electrode_placement="RUL", ef_sf=200),
+        row(second, person="person-B", series=1, dataset_root="synthsr",
+            simulation_electrode_placement="RUL", ef_sf=200),
     ])
     prepared = prepare_population_master(source)
     values = {str(first): np.arange(6, dtype=float), str(second): np.arange(6, dtype=float) + 6}
@@ -305,40 +348,137 @@ def test_run_writes_course_membership_both_maps_and_complete_manifest(tmp_path, 
     assert summary.n_courses.tolist() == [3]
     assert summary.n_patients.tolist() == [2]
     assert summary.n_unique_meshes.tolist() == [2]
+    assert summary.mesh_path.tolist() == ["population_fsavg.msh"]
+    assert summary.mean_field.tolist() == ["asf_5_skin_double_step_0_80_mean"]
+    assert summary.std_field.tolist() == ["asf_5_skin_double_step_0_80_std"]
+    assert summary.dataset_root.tolist() == ["all_datasets"]
+    assert summary.dataset_mode.tolist() == ["pooled"]
+    source_counts = {
+        "original": {"n_courses": 2, "n_patients": 1, "n_unique_meshes": 1},
+        "synthsr": {"n_courses": 1, "n_patients": 1, "n_unique_meshes": 1},
+    }
+    assert json.loads(summary.source_dataset_roots.iloc[0]) == ["original", "synthsr"]
+    assert json.loads(summary.source_dataset_counts.iloc[0]) == source_counts
     assert membership.series_num.tolist() == [1, 2, 1]
+    assert membership.dataset_root.tolist() == ["original", "original", "synthsr"]
     assert set(membership.simulation_electrode_placement) == {"BL", "BT", "RUL"}
     assert manifest["status"] == "complete"
+    assert manifest["settings"]["dataset_mode"] == "pooled"
+    assert manifest["settings"]["output_layout"] == "single_mesh"
+    assert "mean_field" not in manifest["settings"]
+    assert "std_field" not in manifest["settings"]
+    assert manifest["settings"]["group_columns"] == ["asf", "model_type_dir", "step", "threshold"]
+    assert manifest["outputs"]["mesh"] == "population_fsavg.msh"
+    assert "meshes" not in manifest["outputs"]
+    assert manifest["groups"][0]["dataset_root"] == "all_datasets"
+    assert manifest["groups"][0]["dataset_mode"] == "pooled"
+    assert manifest["groups"][0]["source_dataset_roots"] == ["original", "synthsr"]
+    assert manifest["groups"][0]["source_dataset_counts"] == source_counts
+    assert manifest["groups"][0]["mesh_path"] == "population_fsavg.msh"
+    assert manifest["groups"][0]["mean_field"] == "asf_5_skin_double_step_0_80_mean"
+    assert manifest["groups"][0]["std_field"] == "asf_5_skin_double_step_0_80_std"
     assert prepared.source_sha256 in json.dumps(manifest)
     assert len(reads) == 2 and len(written) == 1
+    assert set(written) == {str(destination / "population_fsavg.msh")}
+    assert not (destination / "groups").exists()
     output = next(iter(written.values()))
     fields = {item.field_name: item.value for item in output.nodedata}
-    assert set(fields) == {"magnE_mean_population_mean", "magnE_mean_population_std"}
+    assert set(fields) == {"asf_5_skin_double_step_0_80_mean", "asf_5_skin_double_step_0_80_std"}
     expected = np.stack([values[str(first)], values[str(first)], values[str(second)]])
-    np.testing.assert_allclose(fields["magnE_mean_population_mean"], expected.mean(axis=0))
-    np.testing.assert_allclose(fields["magnE_mean_population_std"], expected.std(axis=0, ddof=0))
+    np.testing.assert_allclose(fields["asf_5_skin_double_step_0_80_mean"], expected.mean(axis=0))
+    np.testing.assert_allclose(fields["asf_5_skin_double_step_0_80_std"], expected.std(axis=0, ddof=0))
+    # Two original courses and one SynthSR course each carry one observation.
+    # Equally weighting the two dataset means would instead give a +3 offset.
+    np.testing.assert_allclose(fields["asf_5_skin_double_step_0_80_mean"], np.arange(6) + 2)
+    np.testing.assert_allclose(fields["asf_5_skin_double_step_0_80_std"], np.full(6, np.sqrt(8)))
     np.testing.assert_array_equal(output.nodes.node_coord, template.nodes.node_coord)
     assert not template.nodedata
 
 
-def test_failed_mesh_does_not_leave_a_complete_manifest(tmp_path, template):
-    path = mesh_file(tmp_path)
-    prepared = prepare_population_master(save_master(tmp_path, [row(path)]))
+def test_multiple_configurations_share_one_mesh_with_distinct_mean_and_std_fields(tmp_path, template):
+    first, second = mesh_file(tmp_path), mesh_file(tmp_path, "second")
+    third = mesh_file(tmp_path, "third")
+    source = save_master(tmp_path, [
+        row(first),
+        row(second, person="person-B", dataset_root="synthsr"),
+        row(second, threshold="90"),
+        row(third, person="person-B", dataset_root="synthsr", threshold="90"),
+    ])
+    prepared = prepare_population_master(source)
+    values = {
+        str(first): np.arange(6, dtype=float),
+        str(second): np.arange(6, dtype=float) + 4,
+        str(third): np.arange(6, dtype=float) + 10,
+    }
+    writes = []
 
-    def bad_loader(_):
+    def writer(mesh, path):
+        writes.append((str(path), deepcopy(mesh)))
+        Path(path).write_text("synthetic mesh output\n")
+
+    destination = run_population_average(
+        prepared, results_root=tmp_path / "outputs", template=template,
+        mesh_loader=lambda path: Surface(values[str(path)]), mesh_writer=writer,
+    )
+    assert len(writes) == 1
+    path, output = writes[0]
+    assert path == str(destination / "population_fsavg.msh")
+    assert list(destination.rglob("*.msh")) == [destination / "population_fsavg.msh"]
+    assert not (destination / "groups").exists()
+    fields = {item.field_name: item.value for item in output.nodedata}
+    assert len(output.nodedata) == len(fields) == 4
+    assert set(fields) == {
+        "asf_5_skin_double_step_0_80_mean", "asf_5_skin_double_step_0_80_std",
+        "asf_5_skin_double_step_0_90_mean", "asf_5_skin_double_step_0_90_std",
+    }
+    np.testing.assert_allclose(fields["asf_5_skin_double_step_0_80_mean"], np.arange(6) + 2)
+    np.testing.assert_allclose(fields["asf_5_skin_double_step_0_80_std"], np.full(6, 2))
+    np.testing.assert_allclose(fields["asf_5_skin_double_step_0_90_mean"], np.arange(6) + 7)
+    np.testing.assert_allclose(fields["asf_5_skin_double_step_0_90_std"], np.full(6, 3))
+    np.testing.assert_array_equal(output.nodes.node_coord, template.nodes.node_coord)
+    for name in ("elm_type", "node_number_list", "tag1", "tag2"):
+        np.testing.assert_array_equal(getattr(output.elm, name), getattr(template.elm, name))
+    assert not output.elmdata
+    assert not template.nodedata
+    summary = pd.read_csv(destination / "group_summary.csv")
+    assert len(summary) == 2
+    assert set(summary.mesh_path) == {"population_fsavg.msh"}
+    assert set(summary.mean_field) | set(summary.std_field) == set(fields)
+    manifest = json.loads((destination / "manifest.json").read_text())
+    assert manifest["n_groups"] == 2
+    assert manifest["outputs"]["mesh"] == "population_fsavg.msh"
+    assert {record["mean_field"] for record in manifest["groups"]} == set(summary.mean_field)
+    assert {record["std_field"] for record in manifest["groups"]} == set(summary.std_field)
+
+
+def test_failed_mesh_does_not_leave_a_complete_manifest(tmp_path, template):
+    first, second = mesh_file(tmp_path), mesh_file(tmp_path, "second")
+    prepared = prepare_population_master(save_master(tmp_path, [
+        row(first), row(second, threshold="90"),
+    ]))
+    writes = []
+
+    def bad_loader(path):
+        if str(path) == str(first):
+            return Surface(np.arange(6, dtype=float))
         raise ValueError("cannot load selected mesh")
 
     with pytest.raises(ValueError):
         run_population_average(
             prepared, results_root=tmp_path / "outputs", template=template,
-            mesh_loader=bad_loader, mesh_writer=lambda *_: None,
+            mesh_loader=bad_loader, mesh_writer=lambda *args: writes.append(args),
         )
+    assert not writes
+    assert not list((tmp_path / "outputs").rglob("population_fsavg.msh"))
     for manifest_path in (tmp_path / "outputs").rglob("manifest.json"):
         assert json.loads(manifest_path.read_text()).get("status") != "complete"
 
 
 def test_cli_dry_run_validates_counts_without_simnibs_or_output(tmp_path):
     mesh = mesh_file(tmp_path)
-    source = save_master(tmp_path, [row(mesh, series=1), row(mesh, series=2)])
+    source = save_master(tmp_path, [
+        row(mesh, series=1), row(mesh, series=2, dataset_root="synthsr"),
+    ])
     output = tmp_path / "must not be created"
     cli = Path(__file__).resolve().parents[1] / "cli/postprocessing/fsaverage/build_group_msh.py"
     # A deliberate import failure makes accidental heavy I/O in dry-run visible.
@@ -354,4 +494,7 @@ def test_cli_dry_run_validates_counts_without_simnibs_or_output(tmp_path):
     assert completed.returncode == 0, completed.stderr
     assert "n_courses" in completed.stdout
     assert "n_unique_meshes" in completed.stdout
+    assert "Dataset mode: pooled" in completed.stdout
+    assert '["original", "synthsr"]' in completed.stdout
+    assert "Configurations: 1;" in completed.stdout
     assert not output.exists()

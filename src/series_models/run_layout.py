@@ -21,6 +21,8 @@ def run_configuration(sex_effect: str, fit_settings: dict, field_name: str = "ma
         "include_ef_interaction": settings.get("include_ef_interaction", True),
         "age_sex_interaction": settings.get("age_sex_interaction", False),
         "formula": settings.get("formula"), "null_formula": settings.get("null_formula"),
+        "link_function": settings.get("link_function", "identity"),
+        "reml": settings.get("reml", False),
     }
     feature = get_model_spec(sex_effect, **model_options)
     null = get_model_spec(sex_effect, null=True, **model_options)
@@ -30,6 +32,8 @@ def run_configuration(sex_effect: str, fit_settings: dict, field_name: str = "ma
     # not change the scientific configuration of existing/default runs.
     if settings.get("model_variant") == "legacy":
         settings.pop("model_variant")
+    if settings.get("link_function") == "identity":
+        settings.pop("link_function")
     for name, default in (("include_baseline", True), ("include_ef_interaction", True), ("age_sex_interaction", False)):
         if settings.get(name) is default:
             settings.pop(name)

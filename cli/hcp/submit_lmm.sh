@@ -44,7 +44,7 @@ from _bootstrap import configure_imports
 
 repository_root = configure_imports()
 from analysis_paths import lmm_analysis_name, lmm_run_dir
-from series_models.model_spec import get_model_spec
+from series_models.model_spec import get_model_spec, model_descriptor, resolve_formula_options_by_sex
 
 
 def readable_file(value):
@@ -80,9 +80,16 @@ def main():
     parser.add_argument("--master-path", default=os.environ.get(
         "HCP_LMM_MASTER_PATH", "/projects/p32903/Alex2/results/hpc/hpc_20261202/clinical_20261203_033426/magnE_mean_clinical_master.csv"))
     parser.add_argument("--field-name", default="magnE_mean")
+    parser.add_argument("--atlas", help="Atlas label for standalone report discovery")
+    parser.add_argument("--link-function", choices=("identity", "log"), default="identity")
+    parser.add_argument("--model-comparison", choices=("none", "auto"), default="none",
+                        help="Optional full/null partial F or bidirectional J comparison for identity/fixed fits")
     parser.add_argument("--sex-effect", choices=("fixed", "random", "both"), default="both")
     parser.add_argument("--formula", help="Explicit full-model fixed-effects formula")
     parser.add_argument("--null-formula", help="Explicit matching null-model fixed-effects formula")
+    for sex in ("fixed", "random"):
+        parser.add_argument(f"--{sex}-formula", help=f"Exact full formula for {sex} sex; overrides --formula")
+        parser.add_argument(f"--{sex}-null-formula", help=f"Matching null formula for {sex} sex")
     baseline = parser.add_mutually_exclusive_group()
     baseline.add_argument("--baseline", dest="include_baseline", action="store_true")
     baseline.add_argument("--no-baseline", dest="include_baseline", action="store_false")
@@ -102,10 +109,14 @@ def main():
                         help="Validate and print commands without writing files or submitting jobs.")
     mode.add_argument("--prepare-and-submit", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(sys.argv[2:])
-    if (args.formula is None) != (args.null_formula is None):
-        parser.error("--formula and --null-formula must be supplied together")
+    for prefix in ("", "fixed_", "random_"):
+        if (getattr(args, prefix + "formula") is None) != (getattr(args, prefix + "null_formula") is None):
+            option = prefix.replace("_", "-")
+            parser.error(f"--{option}formula and --{option}null-formula must be supplied together")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.field_name):
         parser.error("--field-name requires a nonempty field identifier")
+    if args.atlas is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.atlas):
+        parser.error("--atlas requires a nonempty atlas identifier")
     if args.features and (len(args.features) != len(set(args.features))
                           or any(not name or name != name.strip() for name in args.features)):
         parser.error("--features requires unique, nonempty, unpadded parcel identifiers")
@@ -125,24 +136,40 @@ def main():
         raise ValueError("Submission reservation cannot be redirected through a symlink")
     if reservation.exists() and not args.prepare_and_submit:
         raise FileExistsError(f"Preparation is already reserved for this run; choose a fresh name: {reservation}")
-    options = dict(include_baseline=True if args.include_baseline is None else args.include_baseline,
-                   include_ef_interaction=True if args.include_ef_interaction is None else args.include_ef_interaction,
-                   age_sex_interaction=args.age_sex_interaction, formula=args.formula, null_formula=args.null_formula)
+    formula_args = argparse.Namespace(**vars(args))
+    formula_args.include_baseline = True if args.include_baseline is None else args.include_baseline
+    formula_args.include_ef_interaction = True if args.include_ef_interaction is None else args.include_ef_interaction
+    options_by_sex = resolve_formula_options_by_sex(formula_args)
     modes = ["fixed", "random"] if args.sex_effect == "both" else [args.sex_effect]
+    descriptors = {mode: model_descriptor(mode, args.link_function) for mode in modes}
     for sex_effect in modes:
         # Syntax/specification checks only: no master rows or design matrices.
-        get_model_spec(sex_effect, model_variant="baseline_dose", **options)
+        get_model_spec(sex_effect, model_variant="baseline_dose", link_function=args.link_function,
+                       **options_by_sex[sex_effect])
 
     workflow_args = [args.analysis_name, "--master-path", str(master), "--field-name", args.field_name,
-                     "--sex-effect", args.sex_effect, "--all-datasets"]
+                     "--sex-effect", args.sex_effect, "--link-function", args.link_function, "--all-datasets"]
     prepare = [sys.executable, "-B", "-u", str(runner), "prepare",
                "--analysis-name", args.analysis_name,
                "--master-path", str(master),
                "--field-name", args.field_name, "--sex-effect", args.sex_effect,
+               "--link-function", args.link_function,
                "--all-datasets"]
+    if args.atlas is not None:
+        prepare += ["--atlas", args.atlas]
+        workflow_args += ["--atlas", args.atlas]
+    if args.model_comparison != "none":
+        prepare += ["--model-comparison", args.model_comparison]
+        workflow_args += ["--model-comparison", args.model_comparison]
     if args.formula is not None:
         prepare += ["--formula", args.formula, "--null-formula", args.null_formula]
         workflow_args += ["--formula", args.formula, "--null-formula", args.null_formula]
+    for sex in ("fixed", "random"):
+        formula = getattr(args, sex + "_formula")
+        if formula is not None:
+            pair = [f"--{sex}-formula", formula, f"--{sex}-null-formula", getattr(args, sex + "_null_formula")]
+            prepare += pair
+            workflow_args += pair
     if args.include_baseline is not None:
         prepare.append("--baseline" if args.include_baseline else "--no-baseline")
         workflow_args.append("--baseline" if args.include_baseline else "--no-baseline")
@@ -182,6 +209,9 @@ def main():
         receipt_path = reservation / "submission.json"
         receipt = {"schema_version": 1, "status": "reserved", "analysis_name": args.analysis_name,
                    "output_root": str(run_root), "reservation_dir": str(reservation),
+                   "link_function": args.link_function, "distribution_family": "gaussian",
+                   "atlas": args.atlas, "model_descriptors": descriptors,
+                   "comparison_settings": {"method": args.model_comparison},
                    "master_path": str(master), "created_at": datetime.now(ZoneInfo("America/Chicago")).isoformat()}
         save_json(receipt_path, receipt)
         try:
@@ -217,6 +247,8 @@ def main():
 
     controller_directory = os.environ.get("HCP_LMM_CONTROLLER_DIR") if args.prepare_and_submit else None
     controller_status = {"status": "preparing", "analysis_name": args.analysis_name,
+                         "link_function": args.link_function, "distribution_family": "gaussian", "atlas": args.atlas,
+                         "comparison_settings": {"method": args.model_comparison},
                          "output_root": str(run_root), "controller_job_id": os.environ.get("SLURM_JOB_ID")}
 
     def save_controller_status(status, **details):
@@ -288,6 +320,9 @@ def main():
     receipt_path = run_root / "submission.json"
     receipt = {"schema_version": 1, "status": "prepared", "output_root": str(run_root),
                "analysis_name": args.analysis_name, "n_tasks": len(tasks),
+               "link_function": args.link_function, "distribution_family": "gaussian",
+               "atlas": args.atlas, "model_descriptors": descriptors,
+               "comparison_settings": {"method": args.model_comparison},
                "created_at": datetime.now(ZoneInfo("America/Chicago")).isoformat(),
                "prepare_command": prepare, "jobs": []}
 

@@ -12,6 +12,7 @@ import sys
 import numpy as np
 import pandas as pd
 import pytest
+from scipy.stats import permutation_test, rankdata, spearmanr
 
 from simnibs_parcel_analysis.correlations import correlate_predictors
 from simnibs_parcel_analysis.master_correlations import (
@@ -77,9 +78,17 @@ def test_automatic_roi_features_and_independent_exact_permutation_oracle(tmp_pat
     exact_p = min(1, 2 * min(sum(v <= observed for v in dots) / 24,
                              sum(v >= observed for v in dots) / 24))
     assert row["rho"] == pytest.approx(observed / denominator)
+    assert row["r_squared"] == pytest.approx(0.25)
     assert row["p_permutation"] == pytest.approx(exact_p)
     assert (directory / "spearman_raw.csv").is_file()
     assert (directory / "spearman_scaled.csv").is_file()
+    for filename in ("spearman.csv", "spearman_raw.csv", "spearman_scaled.csv"):
+        exported = pd.read_csv(directory / filename)
+        assert "r_squared" in exported
+        assert exported.r_squared.between(0, 1).all()
+    negative = results.loc[(results.x == "magnE_mean_rh.different_component") & (results.value_type == "raw")].iloc[0]
+    assert negative.rho < 0
+    assert negative.r_squared == pytest.approx(49 / 90)
     manifest = json.loads((directory / "manifest.json").read_text())
     assert manifest["status"] == "complete"
     assert manifest["roi_statistics"] == ["mean"]
@@ -188,6 +197,161 @@ def test_drop_missing_uses_one_shared_cohort_for_both_feature_families(tmp_path)
     for path in (directory / "audits").glob("*.npz"):
         with np.load(path, allow_pickle=False) as audit:
             assert audit["x_ranks"].shape[0] == 4
+
+
+def test_per_feature_missing_uses_independent_pairs_and_scipy_oracle(tmp_path):
+    frame = master_frame(6)
+    frame.loc[5, "cgi_change"] = np.nan
+    frame.loc[4, "magnE_mean_lh.network_component"] = np.nan
+    frame.loc[3, "magnE_mean_rh.different_component"] = np.nan
+    frame.loc[2, "magnE_mean_scaled_lh.network_component"] = np.nan
+    directory, _, results = run(tmp_path, frame, missing="per-feature")
+    assert len(results) == 4
+    assert results.status.eq("ok").all()
+    assert results.n_input.eq(6).all()
+    samples = pd.read_csv(directory / "samples.csv", dtype={"series_num": str})
+    dropped = pd.read_csv(directory / "dropped_samples.csv", dtype={"series_num": str})
+    selected_predictors = set(results.x)
+    assert {"person_id", "series_num", "cgi_change", "atlas", "dataset_root"}.issubset(samples.columns)
+    indexed = frame.assign(series_num=frame.series_num.astype(str)).set_index(["person_id", "series_num"]).sort_index()
+    for row in results.itertuples():
+        complete = indexed.loc[indexed[[row.x, "cgi_change"]].notna().all(axis=1)]
+        x, y = complete[row.x].to_numpy(), complete.cgi_change.to_numpy()
+        expected = spearmanr(x, y)
+        oracle = permutation_test(
+            (y,), lambda permuted: spearmanr(x, permuted).statistic,
+            permutation_type="pairings", vectorized=False, alternative="two-sided",
+            n_resamples=NUMERICAL["n_permutations"], batch=NUMERICAL["batch_size"],
+            rng=np.random.default_rng(NUMERICAL["seed"]),
+        )
+        assert row.n == len(complete)
+        assert row.n_dropped == len(frame) - len(complete)
+        assert row.rho == pytest.approx(expected.statistic)
+        assert row.p_value == pytest.approx(expected.pvalue)
+        assert row.p_permutation == pytest.approx(oracle.pvalue)
+        with np.load(directory / row.permutation_audit_path, allow_pickle=False) as audit:
+            feature_index = row.permutation_feature_index
+            assert audit["feature_names"][feature_index] == row.x
+            np.testing.assert_allclose(audit["null_distributions"][feature_index], oracle.null_distribution)
+            centered_x = rankdata(x) - rankdata(x).mean()
+            np.testing.assert_allclose(audit["x_ranks"][:, feature_index], centered_x / np.linalg.norm(centered_x))
+            keys = json.loads(str(audit["sample_keys_json"]))
+            assert [(key["person_id"], key["series_num"]) for key in keys] == complete.index.tolist()
+            sample_metadata = json.loads(str(audit["sample_metadata_json"]))
+            cohort_features = set(audit["feature_names"])
+            assert selected_predictors.intersection(sample_metadata[0]) == cohort_features
+            assert [record["cgi_change"] for record in sample_metadata] == complete.cgi_change.tolist()
+            assert [record[row.x] for record in sample_metadata] == pytest.approx(complete[row.x].tolist())
+        selected = samples.loc[samples.sample_cohort_id.eq(row.sample_cohort_id)]
+        excluded = dropped.loc[dropped.sample_cohort_id.eq(row.sample_cohort_id)]
+        assert list(zip(selected.person_id, selected.series_num)) == complete.index.tolist()
+        assert len(excluded) == row.n_dropped
+        assert selected.analysis_features.map(json.loads).map(lambda names: row.x in names).all()
+        unrelated = list(selected_predictors - set(json.loads(selected.analysis_features.iloc[0])))
+        assert selected[unrelated].isna().all().all()
+    assert sorted(results.n.tolist()) == [4, 4, 4, 5]
+    manifest = json.loads((directory / "manifest.json").read_text())
+    assert manifest["settings"]["missing"] == "per-feature"
+    assert manifest["n_groups"] == 1
+    assert "finite-pair cohort" in manifest["permutation_scheme"]
+
+
+def test_per_feature_retains_untestable_rows_and_serializes_empty_audits(tmp_path):
+    frame = pd.DataFrame({
+        "sample_id": list("abcdef"), "cgi_change": [1, 1, 1, 2, 3, 4],
+        "valid": [6, 1, 3, 2, 5, 4], "allmissing": [np.nan] * 6,
+        "constant": [2] * 6, "small": [1, 2, np.nan, np.nan, np.nan, np.nan],
+        "constant_response": [1, 2, 3, np.nan, np.nan, np.nan],
+    })
+    features = [name for name in frame if name not in ("sample_id", "cgi_change")]
+    directory, _, results = run(tmp_path, frame, features=features, missing="per-feature")
+    by_feature = results.set_index("x")
+    assert set(by_feature.index) == set(features)
+    assert by_feature.loc["valid", "status"] == "ok"
+    assert by_feature.reason.dropna().to_dict() == {
+        "allmissing": "all_missing_predictor", "constant": "constant_predictor",
+        "small": "insufficient_observations", "constant_response": "constant_outcome",
+    }
+    assert by_feature.n.to_dict() == {"valid": 6, "allmissing": 0, "constant": 6, "small": 2, "constant_response": 3}
+    skipped = results.loc[results.status.eq("skipped")]
+    assert skipped[["rho", "rho_abs", "r_squared", "p_value", "p_permutation", "permutation_statistic"]].isna().all().all()
+    literal_results = pd.read_csv(directory / "spearman.csv", dtype=str, keep_default_na=False)
+    assert literal_results.loc[literal_results.status.eq("skipped"), ["rho", "p_value", "p_permutation"]].eq("NaN").all().all()
+    assert skipped.permutation_n_resamples_actual.eq(0).all()
+    assert skipped.permutation_exact.isna().all()
+    assert (results.n + results.n_dropped).eq(6).all()
+    dropped = pd.read_csv(directory / "dropped_samples.csv")
+    for row in skipped.itertuples():
+        with np.load(directory / row.permutation_audit_path, allow_pickle=False) as audit:
+            assert audit["null_distributions"].shape == (1, 0)
+            assert audit["x_ranks"].shape == (row.n, 1)
+            assert np.isnan(audit["x_ranks"]).all()
+            metadata = json.loads(str(audit["audit_metadata_json"]))
+            assert metadata["status"] == ["skipped"]
+            assert metadata["reason"] == [row.reason]
+        excluded = dropped.loc[dropped.sample_cohort_id.eq(row.sample_cohort_id)]
+        assert len(excluded) == row.n_dropped
+    assert len(pd.read_csv(directory / "feature_metadata.csv")) == len(features)
+
+
+def test_per_feature_shared_masks_share_audit_and_keep_feature_indices(tmp_path):
+    frame = master_frame(6)
+    for feature in ("magnE_mean_lh.network_component", "magnE_mean_rh.different_component"):
+        frame.loc[5, feature] = np.nan
+    directory, _, results = run(tmp_path, frame, missing="per-feature")
+    assert len(list((directory / "audits").glob("*.npz"))) == 2
+    for family, rows in results.groupby("value_type"):
+        assert rows.permutation_audit_path.nunique() == 1
+        assert set(rows.permutation_feature_index) == {0, 1}
+        with np.load(directory / rows.permutation_audit_path.iloc[0], allow_pickle=False) as audit:
+            assert audit["x_ranks"].shape == (5 if family == "raw" else 6, 2)
+    samples = pd.read_csv(directory / "samples.csv")
+    assert len(samples) == 11
+    assert samples.analysis_features.map(json.loads).map(len).eq(2).all()
+
+
+def test_per_feature_all_missing_outcome_keeps_every_predictor(tmp_path):
+    frame = master_frame().assign(cgi_change=np.nan)
+    directory, _, results = run(tmp_path, frame, missing="per-feature")
+    assert len(results) == 4
+    assert results.reason.eq("all_missing_outcome").all()
+    assert results.status.eq("skipped").all()
+    assert results.n.eq(0).all()
+    assert results.n_dropped.eq(4).all()
+    assert pd.read_csv(directory / "samples.csv").empty
+    assert len(pd.read_csv(directory / "dropped_samples.csv")) == 8
+
+
+@pytest.mark.parametrize("bad", [np.inf, -np.inf, "invalid"])
+@pytest.mark.parametrize("column", ["cgi_change", "magnE_mean_lh.network_component"])
+def test_per_feature_rejects_infinite_and_malformed_data_before_writes(tmp_path, bad, column):
+    frame = master_frame()
+    frame[column] = frame[column].astype(object)
+    frame.loc[0, column] = bad
+    source = tmp_path / "invalid_pairs.csv"
+    frame.to_csv(source, index=False)
+    destination = tmp_path / "invalid_pairs_output"
+    with pytest.raises(ValueError, match="infinite|numeric"):
+        run_master_correlations(source, missing="per-feature", output_dir=destination, **NUMERICAL)
+    assert not destination.exists()
+
+
+def test_cli_per_feature_missing_preserves_all_nan_predictor(tmp_path):
+    frame = master_frame()
+    frame["magnE_mean_lh.network_component"] = np.nan
+    source = tmp_path / "with_missing.csv"
+    frame.to_csv(source, index=False)
+    output = tmp_path / "pairwise_output"
+    environment = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"}
+    completed = subprocess.run(
+        [sys.executable, "-B", str(RUNNER), "--master-path", str(source), "--missing", "per-feature",
+         "--skip-permutations", "--output-dir", str(output)],
+        cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=60,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    results = pd.read_csv(output / "spearman.csv")
+    assert len(results) == 4
+    assert results.loc[results.x.eq("magnE_mean_lh.network_component"), "reason"].iloc[0] == "all_missing_predictor"
 
 
 @pytest.mark.parametrize("problem", ["missing", "constant_feature", "constant_outcome", "too_small"])
@@ -404,6 +568,20 @@ def test_csv_sample_ids_preserve_leading_zero_distinctions(tmp_path):
     assert results["n"].eq(4).all()
     samples = pd.read_csv(directory / "samples.csv", dtype=str)
     assert set(samples["record_id"]) == {"1", "01", "001", "2"}
+
+
+def test_csv_nan_markers_preserve_literal_na_sample_ids(tmp_path):
+    frame = pd.DataFrame({
+        "record_id": ["NA", "N/A", "01", "001", "other"],
+        "response": [1, 3, 2, 4, 5], "predictor": ["NaN", "nan", 3, 2, 1],
+    })
+    directory, _, results = run(tmp_path, frame, outcome="response", features=["predictor"],
+                                 sample_columns=["record_id"], missing="per-feature")
+    assert results.n.iloc[0] == 3
+    dropped = pd.read_csv(directory / "dropped_samples.csv", keep_default_na=False, dtype=str)
+    assert set(dropped.record_id) == {"NA", "N/A"}
+    assert dropped.missing_columns.map(json.loads).tolist() == [["predictor"], ["predictor"]]
+    assert set(pd.read_csv(directory / "samples.csv", keep_default_na=False, dtype=str).record_id) == {"01", "001", "other"}
 
 
 def test_ordinary_only_runs_keep_rank_audits_with_empty_permutation_nulls(tmp_path):

@@ -1,9 +1,10 @@
 """Vertexwise population maps with one equally weighted observation per course.
 
-The clinical master owns representative-session and simulation selection. A
-shared mesh path can represent several courses: reads are reused, observations
-are not deduplicated. Population SD describes variation across course maps,
-not conductivity uncertainty within a simulation.
+The clinical master owns representative-session and simulation selection.
+Source datasets are pooled within each simulation configuration. A shared mesh
+path can represent several courses: reads are reused, observations are not
+deduplicated. Population SD describes variation across course maps, not
+conductivity uncertainty within a simulation.
 """
 
 from __future__ import annotations
@@ -27,8 +28,10 @@ import pandas as pd
 
 
 CONFIGURATION_COLUMNS = ("asf", "dataset_root", "model_type_dir", "step", "threshold")
+GROUP_COLUMNS = tuple(column for column in CONFIGURATION_COLUMNS if column != "dataset_root")
 COURSE_COLUMNS = ("person_id", "series_num")
 DEFAULT_RESULTS_ROOT = Path("/projects/p32903/Alex2/results/fsaverage")
+OUTPUT_MESH_NAME = "population_fsavg.msh"
 COORDINATE_ATOL_MM = 1e-5
 
 
@@ -101,7 +104,9 @@ def prepare_population_master(
     All selected acute-course rows are retained, including recorded placement
     fallbacks and review flags. No CGI completeness or stimulation covariates
     are required. A malformed or nonacute course fails rather than disappearing
-    from the denominator. Mesh contents are validated during calculation.
+    from the denominator. Datasets are pooled, with one contribution per course
+    within each pooled configuration. Mesh contents are validated during
+    calculation.
     """
     field_name = _field_identifier(field_name)
     source = Path(master_path).expanduser().resolve(strict=True)
@@ -119,11 +124,14 @@ def prepare_population_master(
             rows = selected.loc[~valid, "source_row_number"].tolist()
             raise ValueError(f"Missing or padded {column!r} in clinical master rows {rows}.")
     selected["series_num"] = selected["series_num"].map(_series_number).astype("int64")
-    identity = [*CONFIGURATION_COLUMNS, *COURSE_COLUMNS]
+    identity = [*GROUP_COLUMNS, *COURSE_COLUMNS]
     duplicate = selected.duplicated(identity, keep=False)
     if duplicate.any():
-        detail = selected.loc[duplicate, ["source_row_number", *identity]].to_dict("records")
-        raise ValueError(f"Duplicate acute course within simulation configuration: {detail!r}")
+        detail = selected.loc[duplicate, ["source_row_number", "dataset_root", *identity]].to_dict("records")
+        raise ValueError(
+            "Duplicate acute course within pooled simulation configuration; each "
+            f"course must contribute once across source datasets: {detail!r}"
+        )
     for filename in selected["full_file_path"].unique():
         path = Path(filename)
         if not path.is_absolute() or path.suffix.lower() != ".msh":
@@ -133,16 +141,35 @@ def prepare_population_master(
 
     selected["group_id"] = ""
     records = []
+    output_fields = set()
     for index, (identity_values, group) in enumerate(
-        selected.groupby(list(CONFIGURATION_COLUMNS), sort=True, observed=True), start=1,
+        selected.groupby(list(GROUP_COLUMNS), sort=True, observed=True), start=1,
     ):
         group_id = f"group_{index:03d}"
         selected.loc[group.index, "group_id"] = group_id
+        prefix = "_".join(str(value) for value in identity_values)
+        mean_name = _field_identifier(f"{prefix}_mean")
+        std_name = _field_identifier(f"{prefix}_std")
+        if output_fields.intersection((mean_name, std_name)):
+            raise ValueError(f"Configuration field name collision after joining with underscores: {prefix!r}")
+        output_fields.update((mean_name, std_name))
+        dataset_counts = {
+            dataset: {
+                "n_courses": len(members),
+                "n_patients": int(members["person_id"].nunique()),
+                "n_unique_meshes": int(members["full_file_path"].nunique()),
+            }
+            for dataset, members in group.groupby("dataset_root", sort=True, observed=True)
+        }
         records.append({
-            "group_id": group_id, **dict(zip(CONFIGURATION_COLUMNS, identity_values)),
+            "group_id": group_id, **dict(zip(GROUP_COLUMNS, identity_values)),
+            "dataset_root": "all_datasets", "dataset_mode": "pooled",
+            "source_dataset_roots": json.dumps(sorted(dataset_counts)),
+            "source_dataset_counts": json.dumps(dataset_counts, sort_keys=True),
             "n_courses": len(group), "n_patients": int(group["person_id"].nunique()),
             "n_unique_meshes": int(group["full_file_path"].nunique()),
-            "mesh_path": f"groups/{group_id}/group_fsavg.msh",
+            "mesh_path": OUTPUT_MESH_NAME,
+            "mean_field": mean_name, "std_field": std_name,
         })
     selected = selected.sort_values(["group_id", *COURSE_COLUMNS]).reset_index(drop=True)
     return PopulationInput(source, source_hash, field_name, selected, pd.DataFrame(records), len(frame))
@@ -284,7 +311,7 @@ def run_population_average(
     prepared: PopulationInput, *, results_root: str | Path = DEFAULT_RESULTS_ROOT,
     mesh_loader=None, template=None, mesh_writer=None,
 ) -> Path:
-    """Write one mean/SD mesh per configuration and a completion manifest last.
+    """Write pooled mean/SD fields for all configurations on one fsaverage mesh.
 
     The input master and source meshes are never modified. Failed runs may
     contain partial output but never a completed manifest. Loader/template/
@@ -297,25 +324,26 @@ def run_population_average(
     writer = _write_mesh if mesh_writer is None else mesh_writer
     destination = _new_run_dir(Path(results_root).expanduser().resolve())
     print(f"Population output directory: {destination}", flush=True)
-    mean_name = f"{prepared.field_name}_population_mean"
-    std_name = f"{prepared.field_name}_population_std"
     summary = prepared.summary.copy()
+    output = deepcopy(reference)
+    output.nodedata = []
+    output.elmdata = []
     for record in summary.to_dict("records"):
         group = prepared.courses.loc[prepared.courses["group_id"].eq(record["group_id"])]
         maps = average_course_meshes(group, template=reference, field_name=prepared.field_name,
                                      mesh_loader=mesh_loader)
-        output = deepcopy(reference)
-        output.nodedata = []
-        output.elmdata = []
-        output.add_node_field(maps.mean, mean_name)
-        output.add_node_field(maps.std, std_name)
-        mesh_path = destination / record["mesh_path"]
-        mesh_path.parent.mkdir(parents=True, exist_ok=False)
-        writer(output, str(mesh_path))
-        del output
+        output.add_node_field(maps.mean, record["mean_field"])
+        output.add_node_field(maps.std, record["std_field"])
         gc.collect()
         print(f"{record['group_id']}: N={maps.n_courses} courses, "
-              f"{maps.n_unique_meshes} distinct meshes -> {mesh_path}", flush=True)
+              f"{maps.n_unique_meshes} distinct meshes -> "
+              f"{record['mean_field']}, {record['std_field']}", flush=True)
+
+    mesh_path = destination / OUTPUT_MESH_NAME
+    writer(output, str(mesh_path))
+    print(f"Visualization mesh: {mesh_path} ({len(output.nodedata)} fields)", flush=True)
+    del output
+    gc.collect()
 
     summary.to_csv(destination / "group_summary.csv", index=False)
     _membership(prepared.courses).to_csv(destination / "membership.csv", index=False)
@@ -325,11 +353,11 @@ def run_population_average(
                    "n_source_rows": prepared.source_n_rows,
                    "n_selected_rows": len(prepared.courses)},
         "settings": {"field_name": prepared.field_name,
-                     "group_columns": list(CONFIGURATION_COLUMNS),
+                     "group_columns": list(GROUP_COLUMNS), "dataset_mode": "pooled",
                      "course_columns": list(COURSE_COLUMNS), "sample_unit": "acute_course",
                      "weighting": "equal_course", "variance_ddof": 0,
                      "normalization": "none", "stimulation_scaling": "none",
-                     "mean_field": mean_name, "std_field": std_name},
+                     "output_layout": "single_mesh"},
         "geometry": {"template": "SimNIBS fsaverage central", "resolution": 7,
                      "hemisphere_order": ["lh", "rh"], "n_nodes": int(reference.nodes.nr),
                      "n_triangles": int(reference.elm.nr),
@@ -339,8 +367,13 @@ def run_population_average(
         "n_patients": int(prepared.courses["person_id"].nunique()),
         "n_unique_meshes": int(prepared.courses["full_file_path"].nunique()),
         "outputs": {"summary": "group_summary.csv", "membership": "membership.csv",
-                    "meshes": summary["mesh_path"].tolist()},
-        "groups": summary.to_dict("records"), "numpy_version": np.__version__,
+                    "mesh": OUTPUT_MESH_NAME},
+        "groups": [
+            {**record,
+             "source_dataset_roots": json.loads(record["source_dataset_roots"]),
+             "source_dataset_counts": json.loads(record["source_dataset_counts"])}
+            for record in summary.to_dict("records")
+        ], "numpy_version": np.__version__,
         "pandas_version": pd.__version__,
         "standard_deviation": "Across acute-course maps, not within-simulation conductivity uncertainty.",
     }

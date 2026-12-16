@@ -3,22 +3,30 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from collections import Counter
 from datetime import datetime, timezone
 import hashlib
 import importlib.metadata
 import json
 from pathlib import Path
 import platform
+import re
 import shutil
 
 import numpy as np
 import pandas as pd
 
 from analysis_paths import lmm_analysis_name, resolve_analysis_dir, validate_output_path
-from .cohort import cohort_sha256, require_same_cohort
-from .fitting import FitSettings, fit_feature, fit_null, validate_feature_design, validate_null_design
+from .cohort import canonical_cohort, cohort_sha256, require_same_cohort
+from .fitting import (
+    COEFFICIENT_COLUMNS, FitSettings, fit_feature, fit_null,
+    sample_counts, validate_feature_design, validate_null_design,
+)
 from .hcp_adapter import MODEL_VARIANT, feature_frame, load_hcp_inputs
-from .model_spec import get_model_spec, resolve_formula_options
+from .model_spec import (
+    RandomSexDesignConflict, get_model_spec, model_descriptor,
+    resolve_formula_options, resolve_formula_options_by_sex,
+)
 from simnibs_parcel_analysis.roi_statistics import resolve_roi_statistic
 
 
@@ -46,7 +54,7 @@ def _json(path, data):
 def _csv(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("x", encoding="utf-8", newline="") as stream:
-        data.to_csv(stream, index=False)
+        data.to_csv(stream, index=False, na_rep="NaN")
 
 
 def _sha(path):
@@ -68,7 +76,7 @@ def _source_files(args):
     files = {}
     supplied_files = {"master_path": args.master_path}
     parent = Path(args.master_path).expanduser().resolve().parent
-    for name in ("match_summary.csv", "unassigned_clinical_series.csv"):
+    for name in ("match_summary.csv", "unassigned_clinical_series.csv", "roi_labels.csv"):
         if (parent / name).is_file():
             supplied_files[name] = parent / name
     for key, supplied in supplied_files.items():
@@ -121,17 +129,53 @@ def _validate_sources(manifest):
         path = Path(manifest["output_root"]) / relative
         if _sha(path) != digest:
             raise ValueError(f"Prepared null-model artifact changed: {relative}")
+    for relative, digest in manifest.get("input_snapshots_sha256", {}).items():
+        if _sha(Path(manifest["output_root"]) / relative) != digest:
+            raise ValueError(f"Prepared input snapshot changed: {relative}")
 
 
 FORMULA_KEYS = ("include_baseline", "include_ef_interaction", "age_sex_interaction", "formula", "null_formula")
+MODEL_FIELDS = ("link_function", "distribution_family", "fit_backend", "estimation_convention",
+                "coefficient_scale", "backend_version")
+COMPARISON_KEY = ("configuration_id", "sex_effect_choice", "feature_id", "model_id")
 
 
-def _formula_options(args=None, manifest=None):
+def _empty_coefficients(identity_columns=()):
+    """Keep all-failed and preparation-only exports readable as CSV tables."""
+    columns = [*COEFFICIENT_COLUMNS, *MODEL_FIELDS, "configuration_id", "sex_effect_choice",
+               "feature_id", "model_id", "roi_name", *identity_columns]
+    return pd.DataFrame(columns=list(dict.fromkeys(columns)))
+
+
+def _feature_annotations(manifest, label):
+    """Use frozen display metadata without changing feature or cohort identities."""
+    metadata = dict(manifest.get("feature_metadata", {}).get(label, {}))
+    metadata.setdefault("roi_name", label)
+    return metadata
+
+
+def _formula_options(args=None, manifest=None, sex_effect=None):
     if manifest is not None:
+        if sex_effect is not None and "formula_options_by_sex" in manifest:
+            return _formula_options_by_sex(manifest=manifest)[sex_effect]
         supplied = manifest.get("formula_options", {})
+    elif sex_effect is not None:
+        return resolve_formula_options_by_sex(args)[sex_effect]
     else:
         supplied = {key: getattr(args, key) for key in FORMULA_KEYS if hasattr(args, key)}
     return resolve_formula_options(**supplied)
+
+
+def _formula_options_by_sex(args=None, manifest=None):
+    if manifest is None:
+        return resolve_formula_options_by_sex(args)
+    modes = manifest["sex_effects"]
+    if "formula_options_by_sex" not in manifest:
+        return {mode: _formula_options(manifest=manifest) for mode in modes}
+    supplied = manifest["formula_options_by_sex"]
+    if not isinstance(supplied, dict) or set(supplied) != set(modes):
+        raise ValueError("Saved formula_options_by_sex must match the selected sex effects")
+    return {mode: resolve_formula_options(**supplied[mode]) for mode in modes}
 
 
 def _cohort_options(options):
@@ -140,10 +184,137 @@ def _cohort_options(options):
             "extra_columns": spec.get("cohort_extra_columns", [])}
 
 
-def _settings(sex_effect, options=None, manifest=None):
+def _shared_cohort_options(options_by_sex):
+    requirements = [_cohort_options(options) for options in options_by_sex.values()]
+    return {"model_variant": MODEL_VARIANT,
+            "include_baseline": any(item["include_baseline"] for item in requirements),
+            "extra_columns": list(dict.fromkeys(column for item in requirements for column in item["extra_columns"]))}
+
+
+def _model_options(args=None, manifest=None):
+    """Model choices do not belong in source identities or cohort hashes."""
+    link = (manifest.get("link_function", "identity") if manifest is not None
+            else getattr(args, "link_function", "identity"))
+    if manifest is not None and manifest.get("distribution_family", "gaussian") != "gaussian":
+        raise ValueError("Saved run distribution_family must be gaussian")
+    # Validate even for empty/preparation-only runs, before creating outputs.
+    model_descriptor("fixed", link_function=link)
+    return {"link_function": link}
+
+
+def _comparison_settings(args=None, manifest=None):
+    """Post-fit tests are separate from fitted-model and data identities."""
+    if manifest is None:
+        method = getattr(args, "model_comparison", "none")
+    else:
+        saved = manifest.get("comparison_settings", {"method": "none"})
+        if not isinstance(saved, dict):
+            raise ValueError("Saved comparison_settings must be a dictionary")
+        method = saved.get("method", "none")
+    if not isinstance(method, str) or method not in ("none", "auto"):
+        raise ValueError("model_comparison must be none or auto")
+    return {"method": method}
+
+
+def _missing_policy(args=None, manifest=None):
+    policy = (manifest.get("missing", "error") if manifest is not None
+              else getattr(args, "missing", "error"))
+    if policy not in ("error", "per-feature"):
+        raise ValueError("missing must be error or per-feature")
+    return policy
+
+
+def _feature_sample(frame, label, column, *, missing, cohort_options):
+    """Select observed E values for this one fit, preserving the source frame."""
+    data = feature_frame(frame, label, column)
+    observed = np.isfinite(data.E.to_numpy(float))
+    if missing == "per-feature":
+        data = data.loc[observed].copy()
+    if len(data):
+        cohort = canonical_cohort(data, **cohort_options)
+        digest = cohort_sha256(cohort, **cohort_options)
+    else:
+        # Empty cohorts are identified without weakening canonical_cohort's
+        # strict clinical validation for ordinary callers.
+        cohort = canonical_cohort(frame, **cohort_options).iloc[:0].copy()
+        digest = hashlib.sha256(b"[]").hexdigest()
+    audit = {"cohort_id": digest[:16], "cohort_sha256": digest,
+             "n_input": len(frame), "n_missing": int((~observed).sum()),
+             "n_observations": len(data), "missing_policy": missing}
+    return data, cohort, audit
+
+
+def _sample_cohort_digest(cohort, cohort_options):
+    return (cohort_sha256(cohort, **cohort_options) if len(cohort)
+            else hashlib.sha256(b"[]").hexdigest())
+
+
+def _missing_coefficients(frame, data, status, mode, options, model_options):
+    """Keep unavailable ROI coefficient rows explicit, with no estimates."""
+    terms = status.get("fixed_terms")
+    if isinstance(terms, str):
+        terms = json.loads(terms)
+    if not terms:
+        template = data if len(data) else frame
+        if "E" not in template:
+            template = template.assign(E=1.0, E_x_ef_sf=template.ef_sf)
+        try:
+            terms = get_model_spec(mode, model_variant=MODEL_VARIANT, data=template,
+                                   **options, **model_options)["fixed_terms"]
+        except ValueError:
+            # A subset with one sex level can have no estimable treatment
+            # contrast. Retain the planned original-cohort terms as missing.
+            terms = get_model_spec(mode, model_variant=MODEL_VARIANT,
+                                   sex_levels=sorted(frame.sex.unique()),
+                                   **options, **model_options)["fixed_terms"]
+    rows = pd.DataFrame({"term": terms or ["unavailable"]})
+    for name in COEFFICIENT_COLUMNS:
+        if name not in rows:
+            rows[name] = np.nan
+    rows["status"] = "unavailable"
+    rows["unavailable_reason"] = status.get("error", "Coefficient inference unavailable")
+    return rows
+
+
+def _comparison_counts(table):
+    statuses = Counter(table["comparison_status"].astype(str))
+    return {"attempted": len(table), "available": statuses.get("ok", 0),
+            "unavailable": statuses.get("unavailable", 0), "failed": statuses.get("failed", 0),
+            "partial": int(table["comparison_partial"].astype(str).str.lower().eq("true").sum()),
+            "method_counts": dict(sorted(Counter(table["comparison_method"].astype(str)).items()))}
+
+
+def _descriptor(manifest, mode):
+    return model_descriptor(mode, **_model_options(manifest=manifest))
+
+
+def _check_descriptor(payload, expected, context):
+    """Legacy identity records can omit descriptors; explicit conflicts fail."""
+    for name, value in expected.items():
+        if name not in payload:
+            if expected["link_function"] != "identity":
+                raise ValueError(f"{context} is missing model descriptor {name}")
+            continue
+        if payload[name] != value:
+            raise ValueError(f"{context} model descriptor differs in {name}")
+
+
+def _settings(sex_effect, options=None, manifest=None, model_options=None):
     if manifest is not None:
-        return FitSettings(**manifest["fit_settings"][sex_effect])
-    return FitSettings(sex_effect=sex_effect, model_variant=MODEL_VARIANT, **(options or {}))
+        saved = dict(manifest["fit_settings"][sex_effect])
+        _check_descriptor(saved, _descriptor(manifest, sex_effect), "Frozen fit settings")
+        # These are resolved provenance, not independent dataclass options.
+        for name in MODEL_FIELDS:
+            if name != "link_function":
+                saved.pop(name, None)
+        return FitSettings(**saved)
+    return FitSettings(sex_effect=sex_effect, model_variant=MODEL_VARIANT,
+                       **(options or {}), **(model_options or {}))
+
+
+def _saved_settings(sex_effect, options, model_options):
+    settings = _settings(sex_effect, options, model_options=model_options)
+    return {**asdict(settings), **model_descriptor(sex_effect, **model_options)}
 
 
 def build_plan(args):
@@ -153,47 +324,89 @@ def build_plan(args):
         raise FileExistsError(f"Run directory already exists; choose a fresh analysis name: {root}")
     sources = _source_files(args)
     options = _formula_options(args)
-    cohort_options = _cohort_options(options)
+    options_by_sex = _formula_options_by_sex(args)
+    model_options = _model_options(args)
+    comparison_settings = _comparison_settings(args)
+    missing = _missing_policy(args)
+    atlas = getattr(args, "atlas", None)
+    if atlas is not None and (not isinstance(atlas, str)
+                              or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", atlas) is None):
+        raise ValueError("atlas must be a nonempty filename-safe label")
+    cohort_options = _shared_cohort_options(options_by_sex)
     prepared = load_hcp_inputs(
         Path(sources["master_path"]["path"]),
         field_name=args.field_name, all_datasets=args.all_datasets, features=args.features,
-        **options,
+        **next(iter(options_by_sex.values())), cohort_options=cohort_options, missing=missing,
     )
-    modes = ["fixed", "random"] if args.sex_effect == "both" else [args.sex_effect]
+    modes = list(options_by_sex)
     tasks, configurations, cohorts, design_rows = [], [], {}, []
+    feature_cohorts = {}
     for number, config in enumerate(prepared.configurations, 1):
         config_id = f"configuration_{number:04d}"
         cohort_id = config.cohort_sha256[:16]
-        if cohort_id in cohorts:
-            require_same_cohort(cohorts[cohort_id], config.cohort, **cohort_options)
-        cohorts[cohort_id] = config.cohort
+        if missing == "error":
+            if cohort_id in cohorts:
+                require_same_cohort(cohorts[cohort_id], config.cohort, **cohort_options)
+            cohorts[cohort_id] = config.cohort
         configurations.append({
             "configuration_id": config_id, **config.identity, **config.provenance,
+            **({"atlas": atlas} if atlas else {}),
             "cohort_id": cohort_id, "cohort_sha256": config.cohort_sha256,
             "n_series": len(config.frame), "n_people": int(config.frame.person_id.nunique()),
             "path": f"configurations/{config_id}.csv",
         })
+        if missing == "per-feature":
+            feature_cohorts[config_id] = {}
+            for label, column in prepared.features.items():
+                _, subset, audit = _feature_sample(config.frame, label, column,
+                                                   missing=missing, cohort_options=cohort_options)
+                feature_cohorts[config_id][label] = audit
+                if audit["cohort_id"] in cohorts:
+                    if not subset.empty:
+                        require_same_cohort(cohorts[audit["cohort_id"]], subset, **cohort_options)
+                cohorts[audit["cohort_id"]] = subset
         for mode in modes:
-            validate_null_design(config.cohort, sex_effect=mode, model_variant=MODEL_VARIANT, **options)
+            mode_options = options_by_sex[mode]
+            descriptor = model_descriptor(mode, **model_options)
+            try:
+                validate_null_design(config.cohort, sex_effect=mode, model_variant=MODEL_VARIANT,
+                                     **mode_options, **model_options)
+            except RandomSexDesignConflict:
+                raise
+            except ValueError:
+                if missing == "error":
+                    raise
             tasks.append({"task_id": len(tasks), "configuration_id": config_id,
                           "sex_effect": mode, "cohort_id": cohort_id,
-                          "n_features": len(prepared.features)})
+                          "missing": missing,
+                          "comparison_settings": dict(comparison_settings),
+                          "n_features": len(prepared.features), **descriptor})
             for label, column in prepared.features.items():
-                design = feature_frame(config.frame, label, column)
+                design, _, sample_audit = _feature_sample(config.frame, label, column,
+                                                         missing=missing, cohort_options=cohort_options)
                 try:
-                    diagnostics = validate_feature_design(design, sex_effect=mode, model_variant=MODEL_VARIANT, **options)
-                    design_rows.append({"configuration_id": config_id, "sex_effect_choice": mode,
-                                        "feature_id": label, "status": "prepared", **diagnostics})
+                    diagnostics = validate_feature_design(design, sex_effect=mode, model_variant=MODEL_VARIANT,
+                                                          **mode_options, **model_options)
+                    design_rows.append({**prepared.feature_metadata.get(label, {}),
+                                        "configuration_id": config_id, "sex_effect_choice": mode,
+                                        "feature_id": label, "status": "prepared", **diagnostics,
+                                        **(sample_audit if missing == "per-feature" else {}), **descriptor})
                 except ValueError as error:
+                    if (isinstance(error, RandomSexDesignConflict)
+                            and (missing == "error" or not sample_audit["n_missing"])):
+                        raise
                     # A degenerate individual parcel remains an explicit attempt.
-                    design_rows.append({"configuration_id": config_id, "sex_effect_choice": mode,
-                                        "feature_id": label, "status": "failed", "error": str(error)})
+                    design_rows.append({**prepared.feature_metadata.get(label, {}),
+                                        "configuration_id": config_id, "sex_effect_choice": mode,
+                                        "feature_id": label, "status": "failed", "error": str(error),
+                                        **(sample_audit if missing == "per-feature" else {}), **descriptor})
     if sources != _source_files(args):
         raise ValueError("Inputs changed during preparation")
-    if options.get("formula") and design_rows and all(row["status"] == "failed" for row in design_rows):
+    if missing == "error" and any(item.get("formula") for item in options_by_sex.values()) and design_rows and all(row["status"] == "failed" for row in design_rows):
         raise ValueError("Custom formula produced no valid feature designs: " + design_rows[0]["error"])
-    variants = {mode: {"full": get_model_spec(mode, model_variant=MODEL_VARIANT, **options),
-                       "null": get_model_spec(mode, null=True, model_variant=MODEL_VARIANT, **options)} for mode in modes}
+    variants = {mode: {"full": get_model_spec(mode, model_variant=MODEL_VARIANT, **options_by_sex[mode], **model_options),
+                       "null": get_model_spec(mode, null=True, model_variant=MODEL_VARIANT,
+                                              **options_by_sex[mode], **model_options)} for mode in modes}
     manifest = {
         "schema_version": 1, "analysis_type": "hcp_series_models", "status": "prepared",
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -204,9 +417,14 @@ def build_plan(args):
         "dependencies": {name: importlib.metadata.version(name) for name in (
             "numpy", "pandas", "scipy", "statsmodels", "patsy", "openpyxl", "matplotlib")},
         "model_variant": MODEL_VARIANT, "models": variants, "sex_effects": modes,
+        **model_options, "distribution_family": "gaussian", "atlas": atlas,
         "roi_statistic": resolve_roi_statistic(prepared.master),
-        "formula_options": options, "cohort_options": cohort_options,
-        "fit_settings": {mode: asdict(_settings(mode, options)) for mode in modes},
+        "formula_options": options, "formula_options_by_sex": options_by_sex, "cohort_options": cohort_options,
+        "comparison_settings": comparison_settings,
+        "missing": missing,
+        **({"feature_cohorts": feature_cohorts, "null_cohort_ids": sorted(cohorts)}
+           if missing == "per-feature" else {}),
+        "fit_settings": {mode: _saved_settings(mode, options_by_sex[mode], model_options) for mode in modes},
         "observation_unit": "treatment course", "courses_assumed_independent": True,
         "source_mode": "saved_hcp_clinical_master",
         "clinical_mapping": "preserved from the supplied postprocessing master",
@@ -215,6 +433,8 @@ def build_plan(args):
         "ef_sf": {"name": "electric field scale factor",
                   "definition": "pulse_width_ms * percent_charge * frequency_hz"},
         "features": prepared.features, "excluded_parcels": ["lh.???", "rh.???"],
+        "feature_metadata": prepared.feature_metadata,
+        "region_labels": prepared.region_labels_provenance,
         "configurations": configurations, "tasks": tasks,
         "planned_feature_fits": sum(task["n_features"] for task in tasks),
         "planned_null_fits": len(cohorts) * len(modes),
@@ -235,27 +455,49 @@ def prepare_run(args):
     root.mkdir(parents=True, exist_ok=False)
     _csv(root / "clinical/master.csv", prepared.master)
     _csv(root / "clinical/unassigned_courses.csv", prepared.unassigned_courses)
+    if "roi_labels.csv" in manifest["inputs"]:
+        source = manifest["inputs"]["roi_labels.csv"]
+        snapshot = root / "clinical/roi_labels.csv"
+        shutil.copyfile(source["path"], snapshot)
+        digest = _sha(snapshot)
+        if digest != source["sha256"]:
+            raise ValueError("ROI labels changed while creating the input snapshot")
+        manifest["input_snapshots_sha256"] = {"clinical/roi_labels.csv": digest}
+        manifest["region_labels"].update(snapshot_path="clinical/roi_labels.csv", snapshot_sha256=digest)
     _csv(root / "design_status.csv", designs)
     for entry, config in zip(manifest["configurations"], prepared.configurations):
         _csv(root / entry["path"], config.frame)
         entry["sha256"] = _sha(root / entry["path"])
     _json(root / "tasks.json", manifest["tasks"])
-    options = _formula_options(manifest=manifest)
+    model_options = _model_options(manifest=manifest)
     cohort_options = manifest["cohort_options"]
     manifest["null_artifacts_sha256"] = {}
     for cohort_id, cohort in cohorts.items():
         for mode in manifest["sex_effects"]:
+            options = _formula_options(manifest=manifest, sex_effect=mode)
+            descriptor = _descriptor(manifest, mode)
             folder = root / "null" / mode / cohort_id
             _csv(folder / "model_input.csv", cohort)
             if args.prepare_only:
-                status = {"status": "prepared", **validate_null_design(
-                    cohort, sex_effect=mode, model_variant=MODEL_VARIANT, **options)}
+                try:
+                    status = {"status": "prepared", **validate_null_design(
+                        cohort, sex_effect=mode, model_variant=MODEL_VARIANT, **options, **model_options)}
+                except ValueError as error:
+                    if _missing_policy(manifest=manifest) != "per-feature":
+                        raise
+                    status = {"status": "failed", "converged": False, "error": str(error),
+                              **sample_counts(cohort)}
                 coefficients = pd.DataFrame()
             else:
                 coefficients, status = fit_null(cohort, _settings(mode, manifest=manifest))
-            status.update(sex_effect_choice=mode, cohort_id=cohort_id,
+            status.update(**descriptor, sex_effect_choice=mode, cohort_id=cohort_id,
+                          **({"atlas": manifest["atlas"]} if manifest.get("atlas") else {}),
                           roi_statistic=manifest["roi_statistic"],
-                          cohort_sha256=cohort_sha256(cohort, **cohort_options))
+                          cohort_sha256=_sample_cohort_digest(cohort, cohort_options))
+            if not coefficients.empty:
+                coefficients = coefficients.assign(**descriptor)
+            else:
+                coefficients = _empty_coefficients(("cohort_id", "cohort_sha256", "roi_statistic", "atlas"))
             _json(folder / "status.json", status)
             _csv(folder / "coefficients.csv", coefficients)
             for name in ("model_input.csv", "status.json", "coefficients.csv"):
@@ -273,6 +515,30 @@ def _load_run(analysis_name):
         raise ValueError("Unsupported HCP run manifest")
     if manifest["prepare_only"]:
         raise ValueError("Preparation-only runs cannot be fitted or finalized; use a fresh analysis name")
+    _comparison_settings(manifest=manifest)
+    _missing_policy(manifest=manifest)
+    options_by_sex = _formula_options_by_sex(manifest=manifest)
+    for mode in manifest["sex_effects"]:
+        expected = _descriptor(manifest, mode)
+        settings = _settings(mode, manifest=manifest)
+        if getattr(settings, "link_function", "identity") != expected["link_function"]:
+            raise ValueError("Frozen fit settings differ from the run link_function")
+        options = options_by_sex[mode]
+        if any(getattr(settings, key) != options.get(key) for key in FORMULA_KEYS):
+            raise ValueError("Frozen fit settings differ from the per-sex formula options")
+        for kind in ("full", "null"):
+            saved = manifest["models"][mode][kind]
+            _check_descriptor(saved, expected, "Saved model")
+            resolved = get_model_spec(mode, null=kind == "null", model_variant=MODEL_VARIANT,
+                                      **options, **_model_options(manifest=manifest))
+            if any(saved.get(key) != resolved[key] for key in ("model_id", "fixed_formula")):
+                raise ValueError("Saved model differs from the per-sex formula options")
+    for task in manifest["tasks"]:
+        if task.get("missing", "error") != _missing_policy(manifest=manifest):
+            raise ValueError("Fit-task missing settings differ from the run")
+        _check_descriptor(task, _descriptor(manifest, task["sex_effect"]), "Saved task")
+        if _comparison_settings(manifest={"comparison_settings": task.get("comparison_settings", {"method": "none"})}) != _comparison_settings(manifest=manifest):
+            raise ValueError("Saved task comparison settings differ from the run")
     _validate_sources(manifest)
     return root, manifest
 
@@ -281,10 +547,64 @@ def _read_config(root, entry, cohort_options=None):
     path = validate_output_path(root / entry["path"])
     if not path.is_relative_to(root) or _sha(path) != entry["sha256"]:
         raise ValueError("Prepared configuration data changed")
-    frame = pd.read_csv(path, float_precision="round_trip", keep_default_na=False, na_values=[""])
+    frame = pd.read_csv(path, float_precision="round_trip", keep_default_na=False, na_values=["", "NaN", "nan"])
     if cohort_sha256(frame, **(cohort_options or {"model_variant": MODEL_VARIANT})) != entry["cohort_sha256"]:
         raise ValueError("Prepared configuration cohort hash differs")
     return frame
+
+
+def _sampled_feature(root, manifest, entry, frame, label, column, mode, cohort_options):
+    missing = _missing_policy(manifest=manifest)
+    data, cohort, audit = _feature_sample(frame, label, column,
+                                          missing=missing, cohort_options=cohort_options)
+    if missing == "per-feature":
+        expected = manifest["feature_cohorts"][entry["configuration_id"]][label]
+        if audit != expected:
+            raise ValueError("Prepared feature cohort differs from its frozen plan")
+    else:
+        audit = {"cohort_id": entry["cohort_id"], "cohort_sha256": entry["cohort_sha256"]}
+    folder = root / "null" / mode / audit["cohort_id"]
+    null_status = json.loads((folder / "status.json").read_text())
+    saved = pd.read_csv(folder / "model_input.csv", float_precision="round_trip",
+                        keep_default_na=False, na_values=["", "NaN", "nan"])
+    if cohort.empty:
+        if not saved.empty or list(saved) != list(cohort):
+            raise ValueError("Saved empty null and feature cohorts differ")
+    else:
+        require_same_cohort(saved, cohort, **cohort_options)
+    if null_status["cohort_sha256"] != audit["cohort_sha256"]:
+        raise ValueError("Saved null and feature cohort hashes differ")
+    _check_descriptor(null_status, _descriptor(manifest, mode), "Saved null")
+    if missing == "per-feature":
+        audit.update(n_series=len(data), n_dropped=audit["n_missing"])
+    return data, cohort, null_status, audit
+
+
+def _null_initial(null_status, data, mode, options, model_options):
+    """Embed a matching null estimate as one log-model optimizer start."""
+    if (model_options["link_function"] != "log" or not null_status.get("converged")
+            or null_status.get("likelihood_valid") is not True):
+        return None
+    terms = null_status.get("fixed_terms")
+    estimates = null_status.get("point_coefficients")
+    try:
+        terms = json.loads(terms) if isinstance(terms, str) else terms
+        estimates = json.loads(estimates) if isinstance(estimates, str) else estimates
+        if isinstance(estimates, dict):
+            terms = list(estimates) if terms is None else terms
+            estimates = [estimates[term] for term in terms]
+        if not isinstance(terms, list) or not isinstance(estimates, list) or len(terms) != len(estimates):
+            return None
+        full_terms = get_model_spec(mode, model_variant=MODEL_VARIANT, data=data,
+                                    **options, **model_options)["fixed_terms"]
+        if not set(terms).issubset(full_terms) or not np.isfinite(np.asarray(estimates, float)).all():
+            return None
+        mapping = dict(zip(terms, estimates))
+        return {"fixed_terms": full_terms, "beta": [mapping.get(term, 0.0) for term in full_terms],
+                "residual_variance": null_status.get("residual_variance"),
+                "sex_variance": null_status.get("sex_variance")}
+    except (TypeError, ValueError, KeyError):
+        return None
 
 
 def fit_task(analysis_name, task_id):
@@ -298,114 +618,247 @@ def fit_task(analysis_name, task_id):
     folder = root / "fits" / task["sex_effect"] / task["configuration_id"]
     folder.mkdir(parents=True, exist_ok=False)
     mode = task["sex_effect"]
-    cohort = pd.read_csv(root / "null" / mode / task["cohort_id"] / "model_input.csv",
-                         float_precision="round_trip", keep_default_na=False, na_values=[""])
-    require_same_cohort(cohort, frame, **cohort_options)
-    statuses, coefficients = [], []
+    descriptor = _descriptor(manifest, mode)
+    options = _formula_options(manifest=manifest, sex_effect=mode)
+    model_options = _model_options(manifest=manifest)
+    comparison_settings = _comparison_settings(manifest=manifest)
+    statuses, coefficients, comparisons = [], [], []
     identity = {key: value for key, value in entry.items() if key not in {"path", "sha256"}}
     # Source datasets are retained per observation in configurations/*.csv.
     identity.update({name: json.dumps(identity[name], sort_keys=True) for name in (
         "source_dataset_roots", "source_dataset_counts")})
     for label, column in manifest["features"].items():
-        data = feature_frame(frame, label, column)
-        fitted, status = fit_feature(data, _settings(mode, manifest=manifest))
-        status = {**identity, **status, "feature_id": label, "roi_name": label,
-                  "sex_effect_choice": mode, "patient_random_effect": False}
+        data, cohort, null_status, sample_audit = _sampled_feature(
+            root, manifest, entry, frame, label, column, mode, cohort_options)
+        fit_identity = {**identity, **sample_audit}
+        if _missing_policy(manifest=manifest) == "per-feature":
+            fit_identity["n_people"] = int(data.person_id.nunique())
+        initial = _null_initial(null_status, data, mode, options, model_options)
+        fit_kwargs = {"initial": initial} if initial is not None else {}
+        fitted, status = fit_feature(data, _settings(mode, manifest=manifest), **fit_kwargs)
+        _check_descriptor(status, descriptor, "Feature fit")
+        annotations = _feature_annotations(manifest, label)
+        status = {**annotations, **fit_identity, **status, "feature_id": label,
+                  "sex_effect_choice": mode, "patient_random_effect": False, **descriptor}
+        if comparison_settings["method"] == "auto":
+            from .model_comparison import COMPARISON_FIELDS, compare_model_pair
+
+            full_spec, null_spec = manifest["models"][mode]["full"], manifest["models"][mode]["null"]
+            metrics = compare_model_pair(
+                data, full_status=status, null_status=null_status,
+                full_formula=full_spec["fixed_formula"], null_formula=null_spec["fixed_formula"],
+                sex_effect=mode, link_function=model_options["link_function"], method="auto",
+            )
+            if (not isinstance(metrics, dict) or set(metrics) != set(COMPARISON_FIELDS)
+                    or any(not name.startswith("comparison_") for name in metrics)
+                    or set(metrics).intersection(status)):
+                raise ValueError("Model comparison returned conflicting or incomplete namespaced metrics")
+            status.update(metrics)
+            comparisons.append({**annotations, **fit_identity, **descriptor,
+                                "feature_id": label, "sex_effect_choice": mode,
+                                "model_id": status["model_id"], **metrics})
         statuses.append(status)
+        if fitted.empty and _missing_policy(manifest=manifest) == "per-feature":
+            fitted = _missing_coefficients(frame, data, status, mode, options, model_options)
         if not fitted.empty:
-            coefficients.append(fitted.assign(**{**identity, "feature_id": label, "roi_name": label,
-                                                  "sex_effect_choice": mode, "model_id": status["model_id"]}))
+            coefficients.append(fitted.assign(**{**annotations, **fit_identity, "feature_id": label,
+                                                  "sex_effect_choice": mode, "model_id": status["model_id"],
+                                                  **descriptor}))
     status_table = pd.DataFrame(statuses)
     _csv(folder / "fit_status.csv", status_table)
-    _csv(folder / "coefficients.csv", pd.concat(coefficients, ignore_index=True) if coefficients else pd.DataFrame())
-    summary = {**task, "attempted": len(statuses), "valid_wald": int(status_table.status.eq("ok").sum()),
+    _csv(folder / "coefficients.csv", pd.concat(coefficients, ignore_index=True)
+         if coefficients else _empty_coefficients(identity))
+    artifact_names = ["fit_status.csv", "coefficients.csv"]
+    if comparison_settings["method"] == "auto":
+        from .model_comparison import COMPARISON_FIELDS
+
+        comparison_table = (pd.DataFrame(comparisons) if comparisons else
+                            pd.DataFrame(columns=[*COMPARISON_KEY, *MODEL_FIELDS, *COMPARISON_FIELDS]))
+        _csv(folder / "model_comparisons.csv", comparison_table)
+        artifact_names.append("model_comparisons.csv")
+    summary = {**task, "comparison_settings": comparison_settings,
+               "attempted": len(statuses), "valid_wald": int(status_table.status.eq("ok").sum()),
                "failed_wald": int(status_table.status.eq("failed").sum()),
                "converged": int(status_table.converged.eq(True).sum()), "status": "complete",
-               "artifacts_sha256": {name: _sha(folder / name) for name in ("fit_status.csv", "coefficients.csv")}}
+               "artifacts_sha256": {name: _sha(folder / name) for name in artifact_names}}
+    if comparison_settings["method"] == "auto":
+        summary.update(comparison_settings=comparison_settings, comparison_rows=len(comparisons),
+                       model_comparisons=_comparison_counts(comparison_table))
     _json(folder / "complete.json", summary)
     return summary
 
 
 def finalize_run(analysis_name):
-    from .hcp_aic import compare_hcp_models, save_hcp_aic_plots
+    from .hcp_aic import compare_hcp_models, save_hcp_aic_plots, unavailable_hcp_comparisons
     root, manifest = _load_run(analysis_name)
     options = _formula_options(manifest=manifest)
+    model_options = _model_options(manifest=manifest)
+    comparison_settings = _comparison_settings(manifest=manifest)
     cohort_options = manifest.get("cohort_options", _cohort_options(options))
+    missing = _missing_policy(manifest=manifest)
     if (root / "summary.json").exists():
         raise FileExistsError("Run already finalized")
-    statuses, coefficients, receipts = [], [], []
+    statuses, coefficients, receipts, comparisons = [], [], [], []
     for task in manifest["tasks"]:
         config_entry = next(entry for entry in manifest["configurations"]
                             if entry["configuration_id"] == task["configuration_id"])
         _read_config(root, config_entry, cohort_options)
         folder = root / "fits" / task["sex_effect"] / task["configuration_id"]
         receipt = json.loads((folder / "complete.json").read_text())
+        if receipt.get("missing", "error") != missing:
+            raise ValueError("Fit-task missing settings differ from the run")
+        if _comparison_settings(manifest={"comparison_settings": receipt.get("comparison_settings", {"method": "none"})}) != comparison_settings:
+            raise ValueError("Fit-task comparison settings differ from the run")
+        descriptor = _descriptor(manifest, task["sex_effect"])
+        _check_descriptor(receipt, descriptor, "Fit-task receipt")
         if receipt["attempted"] != task["n_features"]:
             raise ValueError("Incomplete parcel-fit task")
         for name, digest in receipt["artifacts_sha256"].items():
             if _sha(folder / name) != digest:
                 raise ValueError("Fit artifacts changed after completion")
-        table = pd.read_csv(folder / "fit_status.csv")
+        table = pd.read_csv(folder / "fit_status.csv", dtype={name: str for name in MODEL_FIELDS})
         if len(table) != task["n_features"] or set(table.feature_id) != set(manifest["features"]):
             raise ValueError("Missing or duplicated parcel results")
         if table.sex_effect_choice.ne(task["sex_effect"]).any() or table.configuration_id.ne(task["configuration_id"]).any():
             raise ValueError("Fit-task identity mismatch")
+        for _, row in table.iterrows():
+            _check_descriptor(row, descriptor, "Fit-task status")
+        if comparison_settings["method"] == "auto":
+            from .model_comparison import COMPARISON_FIELDS
+
+            if (receipt.get("comparison_settings") != comparison_settings
+                    or receipt.get("comparison_rows") != task["n_features"]
+                    or "model_comparisons.csv" not in receipt["artifacts_sha256"]):
+                raise ValueError("Incomplete model-comparison task receipt")
+            compared = pd.read_csv(folder / "model_comparisons.csv", dtype={name: str for name in MODEL_FIELDS})
+            required = {*COMPARISON_KEY, *MODEL_FIELDS, *COMPARISON_FIELDS, "cohort_sha256"}
+            if not required.issubset(compared.columns) or len(compared) != task["n_features"]:
+                raise ValueError("Incomplete model-comparison artifact")
+            if compared.duplicated(list(COMPARISON_KEY)).any():
+                raise ValueError("Duplicated model-comparison identity")
+            indexed = compared.set_index(list(COMPARISON_KEY))
+            expected_rows = table.set_index(list(COMPARISON_KEY))
+            if set(indexed.index) != set(expected_rows.index):
+                raise ValueError("Model-comparison identity differs from its fit task")
+            indexed = indexed.reindex(expected_rows.index)
+            expected_null = manifest["models"][task["sex_effect"]]["null"]["model_id"]
+            if (indexed.comparison_full_model_id.ne(expected_rows.index.get_level_values("model_id")).any()
+                    or indexed.comparison_null_model_id.ne(expected_null).any()
+                    or indexed.comparison_requested_method.ne("auto").any()
+                    or indexed.cohort_sha256.ne(expected_rows.cohort_sha256).any()):
+                raise ValueError("Model-comparison full/null or cohort identity mismatch")
+            for _, row in compared.iterrows():
+                _check_descriptor(row, descriptor, "Model-comparison artifact")
+            for name in COMPARISON_FIELDS:
+                if name not in expected_rows or not indexed[name].fillna("").astype(str).equals(
+                        expected_rows[name].fillna("").astype(str)):
+                    raise ValueError(f"Model-comparison metrics differ from fit status: {name}")
+            if not compared.comparison_status.isin(["ok", "unavailable", "failed"]).all():
+                raise ValueError("Invalid model-comparison status")
+            comparisons.append(compared)
         statuses.append(table)
         if (folder / "coefficients.csv").stat().st_size > 1:
-            coefficients.append(pd.read_csv(folder / "coefficients.csv"))
+            fitted = pd.read_csv(folder / "coefficients.csv", dtype={name: str for name in MODEL_FIELDS})
+            for _, row in fitted.iterrows():
+                _check_descriptor(row, descriptor, "Fit-task coefficient")
+            coefficients.append(fitted)
         receipts.append(receipt)
     all_status = pd.concat(statuses, ignore_index=True)
     if len(all_status) != manifest["planned_feature_fits"]:
         raise ValueError("Overall parcel-fit count differs from plan")
     aic_tables, null_statuses = [], []
     for mode in manifest["sex_effects"]:
-        for cohort_id in sorted({entry["cohort_id"] for entry in manifest["configurations"]}):
-            folder = root / "null" / mode / cohort_id
-            null = json.loads((folder / "status.json").read_text())
-            cohort = pd.read_csv(folder / "model_input.csv", float_precision="round_trip",
-                                 keep_default_na=False, na_values=[""])
-            if cohort_sha256(cohort, **cohort_options) != null["cohort_sha256"]:
+        options = _formula_options(manifest=manifest, sex_effect=mode)
+        for cohort_id in sorted(set(all_status.loc[all_status.sex_effect_choice.eq(mode), "cohort_id"])):
+            selected = all_status.loc[all_status.sex_effect_choice.eq(mode) & all_status.cohort_id.eq(cohort_id)]
+            first = selected.iloc[0]
+            first_entry = next(item for item in manifest["configurations"]
+                               if item["configuration_id"] == first.configuration_id)
+            first_frame = _read_config(root, first_entry, cohort_options)
+            _, cohort, null, _ = _sampled_feature(
+                root, manifest, first_entry, first_frame, first.feature_id,
+                manifest["features"][first.feature_id], mode, cohort_options)
+            if _sample_cohort_digest(cohort, cohort_options) != null["cohort_sha256"]:
                 raise ValueError("Null-model data changed after preparation")
             null_statuses.append(null)
-            selected = all_status.loc[all_status.sex_effect_choice.eq(mode) & all_status.cohort_id.eq(cohort_id)]
             for config_id, config_status in selected.groupby("configuration_id", sort=True):
                 entry = next(item for item in manifest["configurations"] if item["configuration_id"] == config_id)
                 frame = _read_config(root, entry, cohort_options)
                 def data_for_feature(label):
-                    return feature_frame(frame, label, manifest["features"][label])
+                    data, _, _, audit = _sampled_feature(
+                        root, manifest, entry, frame, label, manifest["features"][label], mode, cohort_options)
+                    if audit["cohort_id"] != cohort_id:
+                        raise ValueError("Feature results use a different null cohort")
+                    return data
+                aic_status = config_status.drop(columns=[name for name in config_status if name.startswith("comparison_")])
+                unavailable = cohort.empty
+                if missing == "per-feature" and not unavailable:
+                    try:
+                        # Invalid tiny subsets can lack sex categories or
+                        # cannot construct the null's categorical design.
+                        get_model_spec(mode, null=True, model_variant=MODEL_VARIANT, data=cohort,
+                                       **options, **model_options)
+                    except ValueError:
+                        if null.get("status") != "failed" or null.get("converged"):
+                            raise
+                        unavailable = True
+                if missing == "per-feature" and unavailable:
+                    # Verify each frozen subset before exporting unavailability.
+                    for label in aic_status.feature_id:
+                        data_for_feature(label)
+                    aic_tables.append(unavailable_hcp_comparisons(
+                        aic_status, null, sex_effect=mode, reason="insufficient_observed_roi_data",
+                        cohort_digest=first.cohort_sha256, n_observations=len(cohort), **model_options))
+                    continue
                 aic_tables.append(compare_hcp_models(
-                    config_status, null, sex_effect=mode, cohort=cohort, **options,
-                    cohort_columns=cohort_options.get("extra_columns", []),
+                    aic_status, null, sex_effect=mode, cohort=cohort, **options, **model_options,
+                    cohort_options=cohort_options,
                     feature_data=data_for_feature,
                 ))
     aic = pd.concat(aic_tables, ignore_index=True)
     # The comparison helper's legacy null-reference schema omits this field;
     # every row belongs to the one statistic validated for this master.
     aic["roi_statistic"] = manifest.get("roi_statistic", "mean")
+    if manifest.get("atlas"):
+        aic["atlas"] = manifest["atlas"]
     # Reserve final output before writing so concurrent finalizers cannot collide.
     (root / "aic").mkdir(exist_ok=False)
     _csv(root / "fit_status.csv", all_status)
-    _csv(root / "coefficients.csv", pd.concat(coefficients, ignore_index=True) if coefficients else pd.DataFrame())
+    _csv(root / "coefficients.csv", pd.concat(coefficients, ignore_index=True)
+         if coefficients else _empty_coefficients())
     _csv(root / "null_results.csv", pd.DataFrame(null_statuses))
     _csv(root / "aic/comparisons.csv", aic)
+    if comparison_settings["method"] == "auto":
+        all_comparisons = pd.concat(comparisons, ignore_index=True)
+        if len(all_comparisons) != manifest["planned_feature_fits"]:
+            raise ValueError("Overall model-comparison count differs from plan")
+        _csv(root / "model_comparisons.csv", all_comparisons)
     plots = []
     for mode in manifest["sex_effects"]:
+        options = _formula_options(manifest=manifest, sex_effect=mode)
         selected = aic.loc[aic.sex_effect_choice.eq(mode)]
-        plots.extend(save_hcp_aic_plots(selected, root / "aic/plots" / mode, sex_effect=mode, **options))
+        plots.extend(save_hcp_aic_plots(selected, root / "aic/plots" / mode, sex_effect=mode,
+                                        **options, **model_options))
     mode_counts = {}
     for mode, table in all_status.groupby("sex_effect_choice"):
         comparisons = aic.loc[aic.sex_effect_choice.eq(mode) & ~aic.is_null]
-        mode_counts[mode] = {"attempted": len(table), "valid_wald": int(table.status.eq("ok").sum()),
+        mode_counts[mode] = {**_descriptor(manifest, mode),
+                             "attempted": len(table), "valid_wald": int(table.status.eq("ok").sum()),
                              "failed_wald": int(table.status.eq("failed").sum()),
                              "converged": int(table.converged.eq(True).sum()),
                              "aic_eligible": int(comparisons.aic_eligible.sum()),
                              "aic_comparison_available": int(comparisons.aic_comparison_available.sum()),
                              "failure_reasons": table.loc[table.status.eq("failed"), "error"].value_counts().to_dict()}
     summary = {"status": "complete", "planned_feature_fits": manifest["planned_feature_fits"],
+               **model_options, "distribution_family": "gaussian", "atlas": manifest.get("atlas"),
                "roi_statistic": manifest.get("roi_statistic", "mean"),
+               "missing": missing,
                "attempted_feature_fits": len(all_status), "null_fits": len(null_statuses),
                "n_configurations": len(manifest["configurations"]), "n_features": len(manifest["features"]),
                "sex_effects": mode_counts, "plots": plots, "tasks": receipts,
                "completed_at_utc": datetime.now(timezone.utc).isoformat()}
+    if comparison_settings["method"] == "auto":
+        summary.update(comparison_settings=comparison_settings,
+                       model_comparisons=_comparison_counts(all_comparisons))
     _json(root / "summary.json", summary)
     return _safe(summary)

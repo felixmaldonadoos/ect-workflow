@@ -23,6 +23,7 @@ N_PERMUTATIONS="${N_PERMUTATIONS:-9999}"
 SEED="${SEED:-42}"
 BATCH_SIZE="${BATCH_SIZE:-256}"
 MISSING="${MISSING:-error}"
+# MISSING=per-feature retains NaN ROIs and tests each ROI's finite outcome/predictor pairs.
 
 if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then
     echo "Usage: sbatch $0 /path/to/masters.tsv (or set MASTERS_TSV)"

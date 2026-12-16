@@ -68,11 +68,15 @@ def _features(value, label):
 def _normalize_config(config, *, base_dir):
     if not isinstance(config, dict):
         raise ValueError("Experiment configuration must be a JSON object")
-    unknown = set(config) - {"master_path", "field_name", "all_datasets", "features", "experiments"}
+    unknown = set(config) - {"master_path", "field_name", "atlas", "link_function", "all_datasets", "features", "experiments"}
     if unknown:
         raise ValueError(f"Unknown configuration keys: {sorted(unknown)}")
     master = _file(config.get("master_path"), "master_path", base_dir=base_dir)
     field_name = _name(config.get("field_name", "magnE_mean"), "field_name")
+    atlas = _name(config["atlas"], "atlas") if config.get("atlas") is not None else None
+    shared_link = config.get("link_function", "identity")
+    if shared_link not in ("identity", "log"):
+        raise ValueError("link_function must be identity or log")
     if config.get("all_datasets", True) is not True:
         raise ValueError("HCP formula experiments require all_datasets=true")
     shared_features = _features(config.get("features"), "features")
@@ -83,7 +87,7 @@ def _normalize_config(config, *, base_dir):
     for number, experiment in enumerate(experiments, 1):
         if not isinstance(experiment, dict):
             raise ValueError(f"Experiment {number} must be an object")
-        unknown = set(experiment) - {"name", "sex_effect", "formula", "null_formula", "features", *_OPTIONS}
+        unknown = set(experiment) - {"name", "sex_effect", "link_function", "formula", "null_formula", "features", *_OPTIONS}
         if unknown:
             raise ValueError(f"Experiment {number} has unknown keys: {sorted(unknown)}")
         name = _name(experiment.get("name"), f"Experiment {number} name")
@@ -93,7 +97,11 @@ def _normalize_config(config, *, base_dir):
         sex_effect = experiment.get("sex_effect", "fixed")
         if not isinstance(sex_effect, str) or sex_effect not in {"fixed", "random", "both"}:
             raise ValueError(f"Experiment {name}: sex_effect must be fixed, random, or both")
+        link = experiment.get("link_function", shared_link)
+        if link not in ("identity", "log"):
+            raise ValueError(f"Experiment {name}: link_function must be identity or log")
         item = {"name": name, "sex_effect": sex_effect,
+                "link_function": link,
                 "features": _features(experiment.get("features", shared_features), f"Experiment {name} features")}
         supplied = [key in experiment for key in ("formula", "null_formula")]
         if any(supplied):
@@ -113,7 +121,8 @@ def _normalize_config(config, *, base_dir):
                     raise ValueError(f"Experiment {name}: {option} must be Boolean")
                 item[option] = value
         normalized.append(item)
-    return {"master_path": str(master), "field_name": field_name, "all_datasets": True,
+    return {"master_path": str(master), "field_name": field_name, "atlas": atlas,
+            "link_function": shared_link, "all_datasets": True,
             "features": shared_features, "experiments": normalized}
 
 
@@ -149,13 +158,16 @@ def build_experiment_plan(config, analysis_prefix, *, launcher_path=None, mode="
                    if explicit else {key: experiment[key] for key in _OPTIONS})
         modes = ("fixed", "random") if experiment["sex_effect"] == "both" else (experiment["sex_effect"],)
         specifications = {
-            sex: {"full": get_model_spec(sex, model_variant="baseline_dose", **options),
-                  "null": get_model_spec(sex, null=True, model_variant="baseline_dose", **options)}
+            sex: {"full": get_model_spec(sex, model_variant="baseline_dose", link_function=experiment["link_function"], **options),
+                  "null": get_model_spec(sex, null=True, model_variant="baseline_dose",
+                                         link_function=experiment["link_function"], **options)}
             for sex in modes
         }
         command = ["bash", str(launcher), analysis_name, "--master-path", settings["master_path"],
                    "--field-name", settings["field_name"], "--all-datasets",
-                   "--sex-effect", experiment["sex_effect"]]
+                   "--sex-effect", experiment["sex_effect"], "--link-function", experiment["link_function"]]
+        if settings["atlas"]:
+            command += ["--atlas", settings["atlas"]]
         if explicit:
             command += ["--formula", experiment["formula"], "--null-formula", experiment["null_formula"]]
         else:
@@ -169,12 +181,15 @@ def build_experiment_plan(config, analysis_prefix, *, launcher_path=None, mode="
                     "prepare-only": [*command, "--prepare-only"], "submit": command}
         plans.append({"name": experiment["name"], "analysis_name": analysis_name,
                       "output_root": str(output), "sex_effect": experiment["sex_effect"],
+                      "link_function": experiment["link_function"], "distribution_family": "gaussian",
+                      "atlas": settings["atlas"],
                       "formula": experiment.get("formula", specifications[modes[0]]["full"]["fixed_formula"]),
                       "null_formula": experiment.get("null_formula", specifications[modes[0]]["null"]["fixed_formula"]),
                       "model_specifications": specifications, "commands": commands,
                       "command": commands[mode], "command_text": shlex.join(commands[mode])})
     return {"schema_version": 1, "mode": mode, "analysis_prefix": prefix,
             "master_path": settings["master_path"], "field_name": settings["field_name"],
+            "link_function": settings["link_function"], "distribution_family": "gaussian", "atlas": settings["atlas"],
             "all_datasets": True, "n_experiments": len(plans), "experiments": plans}
 
 

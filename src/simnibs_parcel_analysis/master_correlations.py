@@ -32,6 +32,7 @@ _RESULT_COLUMNS = {
     "x", "y", "n", "rho", "rho_abs", "r_squared", "p_value", "p_permutation",
     "numpy_version", "scipy_version", "group_id", "value_type", "n_input",
     "n_dropped", "n_people", "source_master_path", "source_master_sha256",
+    "status", "reason", "sample_cohort_id",
 }
 
 
@@ -47,6 +48,7 @@ class MasterCorrelationResult:
     sample_metadata: pd.DataFrame
     dropped_samples: pd.DataFrame
     n_input: int
+    cohort_index: int | None = None
 
 
 def _json(value):
@@ -73,7 +75,7 @@ def _read_csv(path, *, text_columns=(), all_text=False):
     _names(header, "CSV header")
     return pd.read_csv(
         io.BytesIO(contents), dtype=str if all_text else {column: str for column in text_columns},
-        keep_default_na=not all_text,
+        keep_default_na=False, na_values=None if all_text else ["", "NaN", "nan"],
     ), contents
 
 
@@ -157,13 +159,15 @@ def _prepare(master, *, field_name, outcome, values, features, feature_prefixes,
     _names(master.columns, "Master columns")
     if master.empty:
         raise ValueError("Master contains no observations.")
-    if missing not in ("error", "drop"):
-        raise ValueError("missing must be error or drop.")
+    if missing not in ("error", "drop", "per-feature"):
+        raise ValueError("missing must be error, drop, or per-feature.")
     if not isinstance(all_datasets, (bool, np.bool_)):
         raise ValueError("all_datasets must be a boolean.")
     if outcome not in master:
         raise ValueError(f"Outcome column is absent: {outcome!r}")
     selected = master.copy()
+    if missing == "per-feature" and {"analysis_features", "analysis_value_type", "sample_cohort_id"}.intersection(selected):
+        raise ValueError("Master columns conflict with per-feature sample audit columns.")
     if features is None and not feature_prefixes and "field_name" in selected:
         selected = selected.loc[selected["field_name"].eq(field_name)].copy()
         if selected.empty:
@@ -227,6 +231,8 @@ def _prepare(master, *, field_name, outcome, values, features, feature_prefixes,
             selected[name] = column.to_numpy(dtype=float, na_value=np.nan)
         except (TypeError, ValueError, OverflowError) as error:
             raise ValueError(f"Column {name!r} must contain real numeric values.") from error
+        if missing == "per-feature" and np.isinf(selected[name].to_numpy()).any():
+            raise ValueError(f"Column {name!r} contains infinite values; per-feature mode permits NaN only.")
     # The same keyed sample cannot acquire different outcomes in another run,
     # even when the caller elects to discard incomplete observations later.
     counts = selected.groupby(sample_columns, dropna=False)[outcome].nunique(dropna=False)
@@ -247,6 +253,12 @@ def _prepare(master, *, field_name, outcome, values, features, feature_prefixes,
             indexed = indexed.sort_index()
         except TypeError as error:
             raise ValueError("Sample keys must support stable sorting.") from error
+        if missing == "per-feature":
+            # Keep every observation here. Each predictor gets its own finite
+            # outcome/predictor cohort, including an empty audited cohort.
+            dropped = pd.DataFrame(columns=[*sample_columns, "missing_columns"])
+            prepared.append((group_id, configuration, indexed, dropped, len(indexed)))
+            continue
         invalid = ~np.isfinite(indexed[numeric].to_numpy(dtype=float))
         incomplete = invalid.any(axis=1)
         if incomplete.any() and missing == "error":
@@ -276,31 +288,117 @@ def _settings(n_permutations, seed, batch_size, skip_permutations):
         raise ValueError("skip_permutations must be a boolean.")
 
 
+def _untested_audit(frame, features, outcome, reason, *, n_permutations, seed, batch_size,
+                    skip_permutations):
+    """Keep an explicit row and keyed empty numerical audit for an untestable ROI."""
+    row = {
+        "y": outcome, "n": len(frame), "status": "skipped", "reason": reason,
+        **{name: np.nan for name in ("rho", "rho_abs", "r_squared", "p_value", "p_permutation",
+                                     "permutation_statistic")},
+        "permutation_enabled": not skip_permutations,
+        "permutation_type": "pairings", "permutation_vectorized": True,
+        "permutation_n_resamples_requested": n_permutations,
+        "permutation_n_resamples_actual": 0,
+        "permutation_batch_requested": batch_size, "permutation_batch_effective": 0,
+        "permutation_alternative": "two-sided", "permutation_axis": 0,
+        "permutation_seed": seed, "permutation_rng_bit_generator": None,
+        "permutation_rng_initial_state": None, "permutation_exact": None,
+        "permutation_add_one_correction": None,
+        "permutation_statistic_definition": "dot product of centered, L2-normalized average ranks",
+        "permutation_two_sided_convention": "min(1, 2 * min(p_less, p_greater))",
+        "permutation_multiple_testing_adjustment": "none",
+        "numpy_version": np.__version__, "scipy_version": scipy.__version__,
+    }
+    return CorrelationResult(
+        pd.DataFrame([dict(row, x=feature) for feature in features]),
+        np.empty((len(features), 0)), np.full((len(frame), len(features)), np.nan),
+        np.full(len(frame), np.nan), frame.index.copy(),
+    )
+
+
+def _feature_cohorts(frame, columns, sample_columns, outcome):
+    # Features with the same observation mask can share the existing matrix
+    # audit and seeded shuffles. Different masks always receive separate audits.
+    cohorts = {}
+    predictors = frame[columns].to_numpy(dtype=float)
+    response = frame[outcome].to_numpy(dtype=float)
+    missing_response = np.isnan(response)
+    for feature, predictor in zip(columns, predictors.T):
+        missing_predictor = np.isnan(predictor)
+        incomplete = missing_response | missing_predictor
+        complete = ~incomplete
+        if missing_predictor.all():
+            reason = "all_missing_predictor"
+        elif missing_response.all():
+            reason = "all_missing_outcome"
+        elif complete.sum() < 3:
+            reason = "insufficient_observations"
+        elif np.unique(predictor[complete]).size < 2:
+            reason = "constant_predictor"
+        elif np.unique(response[complete]).size < 2:
+            reason = "constant_outcome"
+        else:
+            reason = ""
+        key = (incomplete.tobytes(), reason)
+        if key not in cohorts:
+            cohorts[key] = ([], incomplete, reason)
+        cohorts[key][0].append(feature)
+    for index, (features, incomplete, reason) in enumerate(cohorts.values(), start=1):
+        numeric = frame[[outcome, *features]]
+        dropped = frame.loc[incomplete, sample_columns].reset_index(drop=True)
+        dropped["missing_columns"] = [
+            _json([name for name, absent in zip(numeric, mask) if absent])
+            for mask in numeric.loc[incomplete].isna().to_numpy()
+        ]
+        yield index, features, frame.loc[~incomplete], dropped, reason
+
+
 def _analyze(selections, prepared, sample_columns, metadata, *, outcome, n_permutations,
-             seed, batch_size, skip_permutations):
+             seed, batch_size, skip_permutations, missing):
+    selected_predictors = {column for columns in selections.values() for column in columns}
     for group_id, configuration, frame, dropped, n_input in prepared:
         for family, columns in selections.items():
-            audit = correlate_predictors(
-                frame[columns], frame[outcome], n_permutations=n_permutations,
-                seed=seed, batch_size=batch_size, skip_permutations=skip_permutations,
-            )
-            results = audit.results.copy()
-            for column, value in configuration.items():
-                if column in results:
-                    raise ValueError(f"Grouping column conflicts with a result column: {column!r}")
-                results[column] = value
-            results["group_id"] = group_id
-            results["value_type"] = family
-            results["n_input"] = n_input
-            results["n_dropped"] = len(dropped)
-            if "person_id" in frame:
-                results["n_people"] = frame["person_id"].nunique()
-            extra = metadata.rename(columns={name: f"feature_{name}" for name in metadata if name != "x"})
-            results = results.merge(extra, on="x", how="left", sort=False, validate="one_to_one")
-            yield MasterCorrelationResult(
-                group_id, configuration, family, results, audit,
-                frame.loc[audit.sample_keys].reset_index(drop=True), dropped, n_input,
-            )
+            cohorts = (_feature_cohorts(frame, columns, sample_columns, outcome)
+                       if missing == "per-feature" else [(None, columns, frame, dropped, "")])
+            for cohort_index, selected_columns, complete, excluded, reason in cohorts:
+                if reason:
+                    audit = _untested_audit(
+                        complete, selected_columns, outcome, reason,
+                        n_permutations=n_permutations, seed=seed, batch_size=batch_size,
+                        skip_permutations=skip_permutations,
+                    )
+                else:
+                    audit = correlate_predictors(
+                        complete[selected_columns], complete[outcome], n_permutations=n_permutations,
+                        seed=seed, batch_size=batch_size, skip_permutations=skip_permutations,
+                    )
+                results = audit.results.copy()
+                results["status"] = "skipped" if reason else "ok"
+                results["reason"] = reason
+                for column, value in configuration.items():
+                    if column in results:
+                        raise ValueError(f"Grouping column conflicts with a result column: {column!r}")
+                    results[column] = value
+                results["group_id"] = group_id
+                results["value_type"] = family
+                results["n_input"] = n_input
+                results["n_dropped"] = len(excluded)
+                if cohort_index is not None:
+                    results["sample_cohort_id"] = f"{group_id}_{family}_cohort_{cohort_index:04d}"
+                if "person_id" in complete:
+                    results["n_people"] = complete["person_id"].nunique()
+                extra = metadata.rename(columns={name: f"feature_{name}" for name in metadata if name != "x"})
+                results = results.merge(extra, on="x", how="left", sort=False, validate="one_to_one")
+                sample_metadata_columns = (
+                    [column for column in complete
+                     if column not in selected_predictors or column in selected_columns]
+                    if missing == "per-feature" else complete.columns
+                )
+                yield MasterCorrelationResult(
+                    group_id, configuration, family, results, audit,
+                    complete.loc[audit.sample_keys, sample_metadata_columns].reset_index(drop=True),
+                    excluded, n_input, cohort_index,
+                )
 
 
 def iter_master_correlations(
@@ -314,7 +412,9 @@ def iter_master_correlations(
     Observation keys are explicit. Default grouping uses available simulation,
     atlas, spatial-level, ROI-statistic, and normalization columns, pooling source datasets
     by default. Pass ``all_datasets=False`` to separate them. Complete-case dropping,
-    when requested, uses all selected families together within each group.
+    when requested with ``missing='drop'``, uses all selected families together
+    within each group. ``missing='per-feature'`` uses finite pairs independently
+    for each predictor and keeps untestable predictors with NaN statistics.
     """
     _settings(n_permutations, seed, batch_size, skip_permutations)
     selections, prepared, samples, _, metadata = _prepare(
@@ -324,7 +424,7 @@ def iter_master_correlations(
     )
     yield from _analyze(selections, prepared, samples, metadata, outcome=outcome,
                         n_permutations=n_permutations, seed=seed, batch_size=batch_size,
-                        skip_permutations=skip_permutations)
+                        skip_permutations=skip_permutations, missing=missing)
 
 
 def _new_output(source, output_dir):
@@ -393,9 +493,10 @@ def run_master_correlations(
     seen_groups = set()
     for result in _analyze(
         selections, prepared, samples, annotated, outcome=outcome, n_permutations=n_permutations,
-        seed=seed, batch_size=batch_size, skip_permutations=skip_permutations,
+        seed=seed, batch_size=batch_size, skip_permutations=skip_permutations, missing=missing,
     ):
-        relative = f"audits/{result.group_id}_{result.value_type}.npz"
+        suffix = f"_cohort_{result.cohort_index:04d}" if result.cohort_index is not None else ""
+        relative = f"audits/{result.group_id}_{result.value_type}{suffix}.npz"
         rows = result.results
         rows["permutation_audit_path"] = relative
         rows["permutation_feature_index"] = np.arange(len(rows))
@@ -409,28 +510,41 @@ def run_master_correlations(
             sample_keys_json=np.asarray(keys.to_json(orient="records")),
             sample_metadata_json=np.asarray(result.sample_metadata.to_json(orient="records")),
             audit_metadata_json=np.asarray(_json({**provenance, "configuration": result.configuration,
-                                                  "settings": settings, "value_type": result.value_type})),
+                                                  "settings": settings, "value_type": result.value_type,
+                                                  "status": rows["status"].tolist(),
+                                                  "reason": rows["reason"].tolist()})),
         )
         outputs.append(rows)
         summaries.append({"group_id": result.group_id, **result.configuration,
                           "value_type": result.value_type, "n_input": result.n_input,
                           "n": len(result.sample_metadata), "n_dropped": len(result.dropped_samples),
                           "n_features": len(rows), "permutation_audit_path": relative})
-        if result.group_id not in seen_groups:
-            sample_tables.append(result.sample_metadata.assign(group_id=result.group_id))
+        if missing == "per-feature":
+            cohort_id = rows["sample_cohort_id"].iloc[0]
+            features = _json(rows["x"].tolist())
+            summaries[-1].update(sample_cohort_id=cohort_id, analysis_features=features,
+                                 status=rows["status"].iloc[0], reason=rows["reason"].iloc[0])
+            sample_tables.append(result.sample_metadata.copy().assign(
+                group_id=result.group_id, sample_cohort_id=cohort_id,
+                analysis_value_type=result.value_type, analysis_features=features))
+            dropped_tables.append(result.dropped_samples.assign(
+                group_id=result.group_id, sample_cohort_id=cohort_id,
+                analysis_value_type=result.value_type, analysis_features=features))
+        elif result.group_id not in seen_groups:
+            sample_tables.append(result.sample_metadata.copy().assign(group_id=result.group_id))
             dropped_tables.append(result.dropped_samples.assign(group_id=result.group_id))
-            seen_groups.add(result.group_id)
+        seen_groups.add(result.group_id)
         print(f"{result.group_id} {result.value_type}: n={len(result.sample_metadata)}, "
               f"features={len(rows)}, dropped={len(result.dropped_samples)}", flush=True)
     combined = pd.concat(outputs, ignore_index=True)
-    combined.to_csv(destination / "spearman.csv", index=False)
+    combined.to_csv(destination / "spearman.csv", index=False, na_rep="NaN")
     result_files = ["spearman.csv"]
     for family, rows in combined.groupby("value_type", sort=False):
         filename = f"spearman_{family}.csv"
-        rows.to_csv(destination / filename, index=False)
+        rows.to_csv(destination / filename, index=False, na_rep="NaN")
         result_files.append(filename)
-    pd.DataFrame(summaries).to_csv(destination / "group_summary.csv", index=False)
-    pd.concat(sample_tables, ignore_index=True).to_csv(destination / "samples.csv", index=False)
+    pd.DataFrame(summaries).to_csv(destination / "group_summary.csv", index=False, na_rep="NaN")
+    pd.concat(sample_tables, ignore_index=True).to_csv(destination / "samples.csv", index=False, na_rep="NaN")
     pd.concat(dropped_tables, ignore_index=True).to_csv(destination / "dropped_samples.csv", index=False)
     annotated.to_csv(destination / "feature_metadata.csv", index=False)
     manifest = {
@@ -439,17 +553,25 @@ def run_master_correlations(
         "roi_statistics": list(dict.fromkeys(configuration["roi_statistic"]
                                               for _, configuration, *_ in prepared)),
         "n_hypotheses": len(combined), "features": selections,
+        "n_tested": int(combined["status"].eq("ok").sum()),
+        "n_skipped": int(combined["status"].eq("skipped").sum()),
         "created_at": datetime.now(ZoneInfo("America/Chicago")).isoformat(),
         "sample_unit": samples, "samples_assumed_independent": True,
         "repeated_person_adjustment": "none", "covariate_adjustment": "none",
-        "permutation_scheme": "unrestricted outcome pairings within each configuration; shared shuffles across features",
+        "permutation_scheme": (
+            "unrestricted outcome pairings within each feature's finite-pair cohort"
+            if missing == "per-feature" else
+            "unrestricted outcome pairings within each configuration; shared shuffles across features"),
         "permutation_alternative": "two-sided", "multiple_testing_adjustment": "none",
         "results": {name: {"path": name, "sha256": sha256((destination / name).read_bytes()).hexdigest()}
                     for name in result_files},
         "versions": {"numpy": np.__version__, "pandas": pd.__version__, "scipy": scipy.__version__},
         "sidecar_schema": {"null_distributions": "features x resamples", "x_ranks": "samples x features",
                            "y_ranks": "samples", "feature_names": "ordered original feature columns",
-                           "sample_keys_json": "ordered sample key records (scalar JSON)"},
+                           "sample_keys_json": "ordered sample key records (scalar JSON)",
+                           "untested_features": "zero null resamples and NaN rank arrays; see status/reason",
+                           "per_feature_cohorts": "sample_cohort_id joins results, group_summary, samples and dropped_samples; analysis_features lists each cohort's predictors",
+                           "per_feature_sample_metadata": "sample keys, outcome, non-predictor metadata and only the predictors tested in each cohort; other selected predictors are omitted"},
     }
     (destination / "manifest.json").write_text(_json(manifest) + "\n")
     return destination

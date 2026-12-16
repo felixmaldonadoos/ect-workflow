@@ -27,6 +27,31 @@ _FEATURE_COLUMNS = {"E", "E_x_ef_sf"}
 _IDENTITY_COLUMNS = {"person_id", "subjid", "subjid_base", "subjid_cgi", "subjid_stim", "modeled_subjid"}
 
 
+class RandomSexDesignConflict(ValueError):
+    """Fixed sex-level intercepts exhaust the requested sex random intercept."""
+
+
+def model_descriptor(sex_effect, link_function="identity", *, reml=False):
+    """Resolve fitted-model metadata without changing formula or cohort identity."""
+    if not isinstance(sex_effect, str) or sex_effect not in {"fixed", "random"}:
+        raise ValueError("sex_effect must be 'random' or 'fixed'")
+    if not isinstance(link_function, str) or link_function not in {"identity", "log"}:
+        raise ValueError("link_function must be 'identity' or 'log'")
+    if not isinstance(reml, bool):
+        raise ValueError("reml must be Boolean")
+    logarithmic = link_function == "log"
+    if logarithmic and reml:
+        raise ValueError("REML is unsupported for Gaussian/log models; use ML")
+    return {
+        "link_function": link_function, "distribution_family": "gaussian",
+        "fit_backend": "scipy_gaussian_log_ml" if logarithmic else ("mixedlm" if sex_effect == "random" else "ols"),
+        "backend_version": "2" if logarithmic else "legacy",
+        "estimation_convention": ("gaussian_reml" if reml else
+                                  "marginal_ml_adaptive_quadrature" if logarithmic and sex_effect == "random" else "gaussian_ml"),
+        "coefficient_scale": "log_mean_cgi_change" if logarithmic else "cgi_change",
+    }
+
+
 def _factor_columns(code):
     """Extract data references without mistaking transform names for columns."""
     columns = []
@@ -138,6 +163,34 @@ def resolve_formula_options(*, include_baseline=True, include_ef_interaction=Tru
     return options
 
 
+def resolve_formula_options_by_sex(args):
+    """Resolve complete mode overrides, then the shared pair, then presets.
+
+    Missing argparse attributes retain the historical shared/preset behavior.
+    Formula normalization preserves the requested model terms; it never removes
+    a fixed sex effect from a user-supplied random-model formula.
+    """
+    selected = getattr(args, "sex_effect", "both")
+    if selected not in ("fixed", "random", "both"):
+        raise ValueError("sex_effect must be fixed, random, or both")
+    modes = ("fixed", "random") if selected == "both" else (selected,)
+    defaults = {name: getattr(args, name, value) for name, value in _DEFAULT_OPTIONS.items()}
+    shared = {name: getattr(args, name, None) for name in ("formula", "null_formula")}
+    # Validate shared pairedness even when both modes have explicit overrides.
+    resolve_formula_options(**defaults, **shared)
+    resolved = {}
+    for mode in ("fixed", "random"):
+        pair = {name: getattr(args, f"{mode}_{name}", None) for name in ("formula", "null_formula")}
+        if (pair["formula"] is None) != (pair["null_formula"] is None):
+            raise ValueError(f"{mode} custom models require both {mode}_formula and {mode}_null_formula")
+        if mode not in modes:
+            if pair["formula"] is not None:
+                raise ValueError(f"{mode} formula overrides require selecting sex_effect={mode} or both")
+            continue
+        resolved[mode] = resolve_formula_options(**defaults, **(pair if pair["formula"] is not None else shared))
+    return resolved
+
+
 def formula_design(formula, data):
     """Build the complete finite Patsy design; missing rows are never dropped."""
     import numpy as np
@@ -185,7 +238,7 @@ def _custom_designs(formula, null_formula, data):
 def get_model_spec(
     sex_effect="random", *, null=False, sex_levels=None, model_variant="legacy",
     include_baseline=True, include_ef_interaction=True, age_sex_interaction=False,
-    formula=None, null_formula=None, data=None,
+    formula=None, null_formula=None, data=None, link_function="identity", reml=False,
 ) -> dict:
     """Resolve exact full/null fixed designs and the separately selected sex backend.
 
@@ -194,6 +247,7 @@ def get_model_spec(
     """
     if not isinstance(sex_effect, str) or sex_effect not in {"random", "fixed"}:
         raise ValueError("sex_effect must be 'random' or 'fixed'")
+    descriptor = model_descriptor(sex_effect, link_function, reml=reml)
     if not isinstance(null, bool):
         raise ValueError("null must be Boolean")
     if not isinstance(model_variant, str) or model_variant not in {"legacy", "baseline_dose"}:
@@ -271,8 +325,17 @@ def get_model_spec(
             model_id += f"__formula_{fingerprint}"
         required = [*(["cgi_start"] if model_variant == "baseline_dose" and options["include_baseline"] else []),
                     *(["ef_sf"] if model_variant == "baseline_dose" or options["include_ef_interaction"] else []), "age", "sex"]
+    # Leave the historical identity hash inputs and IDs untouched. A log model
+    # includes the numerical convention as well as its full/null formulas.
+    if link_function != "identity":
+        fingerprint = hashlib.sha256(json.dumps(
+            {"full_formula": full_formula, "null_formula": saved_null_formula,
+             "sex_effect": sex_effect, **descriptor}, sort_keys=True, separators=(",", ":"),
+        ).encode()).hexdigest()[:16]
+        model_id = f"gaussian_log_{sex_effect}_{fingerprint}_{'null' if null else 'full'}_v1"
     p = len(terms) if terms is not None else None
     return {
+        **descriptor,
         "model_variant": model_variant, **options, "formula_options": dict(options),
         "custom_formula": custom, "model_id": model_id, "fixed_formula": selected_formula,
         "full_formula": full_formula, "null_formula": saved_null_formula,
@@ -287,7 +350,7 @@ def get_model_spec(
         "sex_reference": levels[0] if levels and (not random or options["age_sex_interaction"])
                          and (not custom or "sex" in formula_columns(selected_formula)) else None,
         "n_fixed_effects": p, "n_parameters": p + (2 if random else 1) if p is not None else None,
-        "fit_backend": "mixedlm" if random else "ols", "outer_group": "constant" if random else None,
+        "outer_group": "constant" if random else None,
         "n_outer_groups": 1 if random else 0, "group_random_intercept": False,
         "n_group_random_intercepts": 0, "patient_random_effect": False,
         "observation_unit": "treatment series", "centering": "none", "standardization": "none",

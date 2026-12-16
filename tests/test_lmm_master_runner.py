@@ -129,10 +129,21 @@ def test_explicit_model_options_and_dataset_separation_reach_preparation(cli, wo
     assert prepared.features == ["lh.custom_roi"]
 
 
-def test_unpaired_formula_is_rejected_before_preparation(cli, workflow):
+@pytest.mark.parametrize("flag", ["--formula", "--null-formula", "--fixed-formula", "--fixed-null-formula",
+                                  "--random-formula", "--random-null-formula"])
+def test_unpaired_formula_is_rejected_before_preparation(cli, workflow, flag):
     with pytest.raises(SystemExit):
-        cli.parse_args(arguments("--formula", "cgi_change ~ E + age"))
+        cli.parse_args(arguments(flag, "cgi_change ~ E + age"))
     assert not workflow.preparations and not workflow.commands
+
+
+def test_sex_specific_formula_pairs_reach_preparation_exactly(cli, workflow):
+    pairs = {"fixed_formula": "cgi_change ~ E + age + C(sex)",
+             "fixed_null_formula": "cgi_change ~ age + C(sex)",
+             "random_formula": "cgi_change ~ E + age", "random_null_formula": "cgi_change ~ age"}
+    flags = [item for key, value in pairs.items() for item in ("--" + key.replace("_", "-"), value)]
+    assert cli.main(arguments("--prepare-only", *flags)) == 0
+    assert all(getattr(workflow.preparations[0], key) == value for key, value in pairs.items())
 
 
 @pytest.fixture
@@ -169,19 +180,22 @@ def launcher(tmp_path):
         while position < len(arguments):
             option = arguments[position]
             if option in ('--all-datasets', '--separate-datasets', '--baseline',
-                          '--no-baseline', '--ef-interaction', '--no-ef-interaction'):
+                          '--no-baseline', '--ef-interaction', '--no-ef-interaction', '--dry-run',
+                          '--age-sex-interaction', '--prepare-only'):
                 flags.append(option)
                 position += 1
             else:
                 options[option] = arguments[position + 1]
                 position += 2
-        with Path(os.environ['LMM_RUNNER_CAPTURE']).open('a') as stream:
+        dry_run = '--dry-run' in flags
+        capture_key = 'LMM_PREFLIGHT_CAPTURE' if dry_run else 'LMM_RUNNER_CAPTURE'
+        with Path(os.environ[capture_key]).open('a') as stream:
             stream.write(json.dumps({'options': options, 'flags': flags,
                                      'results_dir': os.environ.get('RESULTS_DIR')}) + '\n')
         name = options['--analysis-name']
         print('stdout:' + name, flush=True)
         print('stderr:' + name, file=sys.stderr, flush=True)
-        state_path = os.environ.get('LMM_POOL_STATE')
+        state_path = os.environ.get('LMM_PREFLIGHT_POOL_STATE' if dry_run else 'LMM_POOL_STATE')
 
         def state(change=0):
             with Path(state_path).open('a+') as stream:
@@ -199,6 +213,24 @@ def launcher(tmp_path):
                     stream.flush()
                 return value
 
+        if dry_run:
+            assert not Path(os.environ['RESULTS_DIR']).exists(), 'Preflight must not create the batch'
+            if state_path:
+                state(1)
+            try:
+                if state_path:
+                    deadline = time.monotonic() + 5
+                    while state()['peak'] < 2:
+                        assert time.monotonic() < deadline, 'Preflight processes did not overlap'
+                        time.sleep(0.01)
+                if os.environ.get('LMM_PREFLIGHT_FAIL') in ('1', name):
+                    print('Random sex design conflict: fixed terms span sex intercepts', file=sys.stderr)
+                    raise SystemExit(24)
+                print('{}')
+            finally:
+                if state_path:
+                    state(-1)
+            raise SystemExit(0)
         if state_path:
             with (Path(os.environ['RESULTS_DIR']) / 'masters.tsv').open() as stream:
                 registered = list(csv.DictReader(stream, delimiter='\t'))
@@ -235,7 +267,8 @@ def launcher(tmp_path):
         arguments = sys.argv[1:]
         prefix = ['--exclusive', '--exact', '--nodes=1', '--ntasks=1', '--cpus-per-task=1', '--mem=0']
         assert arguments[:len(prefix)] == prefix
-        with Path(os.environ['LMM_SRUN_CAPTURE']).open('a') as stream:
+        capture_key = 'LMM_PREFLIGHT_SRUN_CAPTURE' if '--dry-run' in arguments else 'LMM_SRUN_CAPTURE'
+        with Path(os.environ[capture_key]).open('a') as stream:
             stream.write(json.dumps(arguments) + '\n')
         os.execv(arguments[len(prefix)], arguments[len(prefix):])
     ''').lstrip())
@@ -246,7 +279,13 @@ def launcher(tmp_path):
         "MASTERS_TSV": str(registry),
         "LMM_RUNNER_CAPTURE": str(capture), "SLURM_JOB_ID": "test_job", "SLURM_NTASKS": "1",
         "LMM_SRUN_CAPTURE": str(srun_capture),
+        "LMM_PREFLIGHT_CAPTURE": str(tmp_path / "preflight.jsonl"),
+        "LMM_PREFLIGHT_SRUN_CAPTURE": str(tmp_path / "preflight_srun.jsonl"),
         "SEX_EFFECT": "both", "FIELD_NAME": "magnE_mean",
+        "LINK_FUNCTIONS": "identity",
+        "MODEL_COMPARISON": "none",
+        **{key: "" for key in ("FORMULA", "NULL_FORMULA", "FIXED_FORMULA", "FIXED_NULL_FORMULA",
+                                "RANDOM_FORMULA", "RANDOM_NULL_FORMULA")},
         "PATH": str(binaries) + os.pathsep + os.environ.get("PATH", ""),
     }
     return SimpleNamespace(root=tmp_path, masters=masters, registry=registry,
@@ -277,6 +316,31 @@ def test_named_master_launcher_uses_one_batch_root_and_pooled_models(launcher):
     assert all(path.read_text() == "roi_statistic,person_id,series_num\nmean,fixture,1\n"
                for path in launcher.masters.values())
     assert not launcher.srun_capture.exists()
+
+
+def test_comparison_option_reaches_preflight_and_fits(launcher):
+    completed = subprocess.run(["bash", str(LAUNCHER)], cwd=launcher.root,
+                               env={**launcher.environment, "MODEL_COMPARISON": "auto"},
+                               text=True, capture_output=True, timeout=60)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    for path in (launcher.capture, Path(launcher.environment["LMM_PREFLIGHT_CAPTURE"])):
+        calls = [json.loads(line) for line in path.read_text().splitlines()]
+        assert len(calls) == 3
+        assert all(call["options"]["--model-comparison"] == "auto" for call in calls)
+
+
+def test_invalid_comparison_setting_creates_no_outputs(launcher):
+    completed = subprocess.run(["bash", str(LAUNCHER)], cwd=launcher.root,
+                               env={**launcher.environment, "MODEL_COMPARISON": "j"},
+                               text=True, capture_output=True, timeout=60)
+    assert completed.returncode != 0
+    assert not launcher.capture.exists()
+    assert not Path(launcher.environment["RESULTS_ROOT"]).exists()
+
+
+def test_comparison_option_reaches_main_preparation(cli, workflow):
+    assert cli.main(arguments("--prepare-only", "--model-comparison", "auto")) == 0
+    assert workflow.preparations[0].model_comparison == "auto"
 
 
 def test_launcher_parallelizes_masters_with_bounded_slurm_steps_and_separate_logs(launcher):
@@ -315,6 +379,26 @@ def test_launcher_parallelizes_masters_with_bounded_slurm_steps_and_separate_log
     assert "All LMM runs complete:" in completed.stdout
 
 
+def test_both_links_share_the_existing_bounded_outer_pool(launcher):
+    state_path = launcher.root / "pool.json"
+    completed = subprocess.run(
+        ["bash", str(LAUNCHER)], cwd=launcher.root,
+        env={**launcher.environment, "SLURM_NTASKS": "2", "LMM_POOL_STATE": str(state_path),
+             "LINK_FUNCTIONS": "identity log"},
+        text=True, capture_output=True, timeout=60,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    state = json.loads(state_path.read_text())
+    expected = {name + suffix for name in launcher.masters for suffix in ("", "_log")}
+    assert state["peak"] == 2 and state["active"] == 0
+    assert set(state["started"]) == set(state["finished"]) == expected
+    calls = [json.loads(line) for line in launcher.capture.read_text().splitlines()]
+    assert len(calls) == 6
+    assert all(call["options"]["--sex-effect"] == "both" for call in calls)
+    batch = Path(calls[0]["results_dir"])
+    assert all((batch / "logs" / (name + ".out")).is_file() for name in expected)
+
+
 def test_parallel_master_failure_is_nonzero_and_never_reports_success(launcher):
     state_path = launcher.root / "pool.json"
     completed = subprocess.run(
@@ -329,6 +413,55 @@ def test_parallel_master_failure_is_nonzero_and_never_reports_success(launcher):
     assert state["peak"] <= 2 and state["active"] == 0
     assert "mni_yeo2011_mean" in state["finished"]
     assert len(state["started"]) == len(set(state["started"]))
+
+
+def test_preflight_is_bounded_once_per_master_and_forwards_sex_pairs(launcher):
+    state_path = launcher.root / "preflight pool.json"
+    formulas = {"FIXED_FORMULA": "cgi_change ~ E + age + C(sex)",
+                "FIXED_NULL_FORMULA": "cgi_change ~ age + C(sex)",
+                "RANDOM_FORMULA": "cgi_change ~ E + age", "RANDOM_NULL_FORMULA": "cgi_change ~ age"}
+    completed = subprocess.run(
+        ["bash", str(LAUNCHER)], cwd=launcher.root,
+        env={**launcher.environment, **formulas, "LINK_FUNCTIONS": "identity log", "SLURM_NTASKS": "2",
+             "LMM_PREFLIGHT_POOL_STATE": str(state_path)}, text=True, capture_output=True, timeout=60,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    state = json.loads(state_path.read_text())
+    assert state["peak"] == 2 and state["active"] == 0
+    assert sorted(state["started"]) == sorted(state["finished"]) == sorted(launcher.masters)
+    previews = [json.loads(line) for line in Path(launcher.environment["LMM_PREFLIGHT_CAPTURE"]).read_text().splitlines()]
+    calls = [json.loads(line) for line in launcher.capture.read_text().splitlines()]
+    assert len(previews) == 3 and len(calls) == 6
+    for call in [*previews, *calls]:
+        for name, formula in formulas.items():
+            assert call["options"]["--" + name.lower().replace("_", "-")] == formula
+
+
+@pytest.mark.parametrize("tasks", ["1", "2"])
+def test_preflight_failure_leaves_no_batch_or_fitting_workers(launcher, tasks):
+    completed = subprocess.run(
+        ["bash", str(LAUNCHER)], cwd=launcher.root,
+        env={**launcher.environment, "SLURM_NTASKS": tasks, "LMM_PREFLIGHT_FAIL": "mni_yeo2011_mean"},
+        text=True, capture_output=True, timeout=60,
+    )
+    assert completed.returncode == 24
+    assert "Random sex design conflict" in completed.stderr
+    assert not Path(launcher.environment["RESULTS_ROOT"]).exists()
+    assert not launcher.capture.exists()
+    assert "All LMM runs complete:" not in completed.stdout
+
+
+@pytest.mark.parametrize("name", ["FORMULA", "NULL_FORMULA", "FIXED_FORMULA", "FIXED_NULL_FORMULA",
+                                  "RANDOM_FORMULA", "RANDOM_NULL_FORMULA"])
+def test_runner_rejects_incomplete_pairs_before_preflight(launcher, name):
+    completed = subprocess.run(
+        ["bash", str(LAUNCHER)], cwd=launcher.root,
+        env={**launcher.environment, name: "cgi_change ~ age"}, text=True, capture_output=True, timeout=60,
+    )
+    assert completed.returncode != 0
+    assert name in completed.stderr
+    assert not Path(launcher.environment["LMM_PREFLIGHT_CAPTURE"]).exists()
+    assert not Path(launcher.environment["RESULTS_ROOT"]).exists()
 
 
 @pytest.mark.parametrize("tasks", ["0", "-1", "1.5", "many"])

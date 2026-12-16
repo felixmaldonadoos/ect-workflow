@@ -36,6 +36,7 @@ def fit_status(sex_effect: str, *, null: bool = False, likelihood: float = -18, 
         **{name: spec[name] for name in (
             "model_id", "fixed_formula", "sex_effect_choice", "sex_effect", "fit_backend", "model_variant",
             "n_parameters", "n_fixed_effects",
+            "link_function", "distribution_family", "estimation_convention", "coefficient_scale", "backend_version",
             "include_baseline", "include_ef_interaction", "age_sex_interaction",
         )},
         "formula": spec["fixed_formula"], "fit_method": "ML", "reml": False,
@@ -47,6 +48,7 @@ def fit_status(sex_effect: str, *, null: bool = False, likelihood: float = -18, 
         "residual_variance": 1.0, "sex_variance": 0.2 if sex_effect == "random" else None,
         "sex_variance_boundary": False, "any_variance_boundary": False,
         "random_effects_covariance_singular": False, "boundary_tolerance": 1e-8,
+        **({"likelihood_valid": True} if spec["link_function"] == "log" else {}),
     }
 
 
@@ -61,13 +63,33 @@ def candidates(sex_effect: str, **options) -> pd.DataFrame:
 
 class TestHCPAIC(unittest.TestCase):
     def compare(self, sex_effect="fixed", features=None, null=None, cohort=None, feature_data=None,
-                full_spec=None, null_spec=None, cohort_columns=None, **options):
+                full_spec=None, null_spec=None, cohort_columns=None, cohort_options=None, **options):
         return compare_hcp_models(
             candidates(sex_effect, **options) if features is None else features,
             fit_status(sex_effect, null=True, likelihood=-20, **options) if null is None else null,
             sex_effect=sex_effect, cohort=clinical_cohort() if cohort is None else cohort,
-            feature_data=feature_data, full_spec=full_spec, null_spec=null_spec, cohort_columns=cohort_columns, **options,
+            feature_data=feature_data, full_spec=full_spec, null_spec=null_spec, cohort_columns=cohort_columns,
+            cohort_options=cohort_options, **options,
         )
+
+    def test_shared_union_cohort_hash_is_independent_of_mode_formula_terms(self):
+        data = clinical_cohort().assign(E=np.sin(np.arange(12)), site=["north", "south"] * 6,
+                                        pulse_width_ms=np.linspace(.2, 1., 12))
+        shared = {"model_variant": "baseline_dose", "include_baseline": True,
+                  "extra_columns": ["site", "pulse_width_ms"]}
+        digest = cohort_sha256(data, **shared)
+        options = {"formula": "cgi_change ~ E + age", "null_formula": "cgi_change ~ age"}
+        features = candidates("random", data=data, **options).assign(cohort_sha256=digest)
+        null = {**fit_status("random", null=True, data=data, **options), "cohort_sha256": digest}
+        table = self.compare("random", features=features, null=null, cohort=data,
+                             feature_data=lambda _: data, cohort_options=shared, **options)
+        self.assertTrue(table.cohort_sha256.eq(digest).all())
+        self.assertTrue(table.include_baseline.eq(False).all())
+        self.assertTrue(table.loc[~table.is_null, "n_fixed_effects"].eq(3).all())
+        self.assertTrue(table.loc[table.is_null, "n_fixed_effects"].eq(2).all())
+        with self.assertRaisesRegex(ValueError, "cohort_sha256"):
+            self.compare("random", features=features, null=null, cohort=data,
+                         feature_data=lambda _: data, **options)
 
     def test_parameter_counts_deltas_weights_and_configuration_null_references(self):
         for choice in ("fixed", "random"):
@@ -87,6 +109,32 @@ class TestHCPAIC(unittest.TestCase):
                     self.assertEqual(rows.loc["lh.V1", "delta_aic"], 0)
                     self.assertEqual(rows.loc["lh.V1", "aic_rank_within_configuration"], 1)
                     self.assertEqual(rows.loc["null", "aic_rank_within_configuration"], 3)
+
+    def test_log_link_requires_matching_null_and_verified_likelihood(self):
+        for choice in ("fixed", "random"):
+            with self.subTest(sex_effect=choice):
+                rows = self.compare(choice, link_function="log")
+                self.assertTrue(rows.aic_eligible.all())
+                self.assertTrue(rows.link_function.eq("log").all())
+                self.assertTrue(rows.coefficient_scale.eq("log_mean_cgi_change").all())
+                features = candidates(choice, link_function="log")
+                features.loc[0, "likelihood_valid"] = False
+                failed = self.compare(choice, features=features, link_function="log").set_index("feature_id").loc["lh.V1"]
+                self.assertFalse(failed.aic_eligible)
+                self.assertIn("likelihood_invalid", json.loads(failed.ineligible_reasons))
+                with self.assertRaisesRegex(ValueError, "model_id|fit_backend|link_function"):
+                    self.compare(choice, null=fit_status(choice, null=True), link_function="log")
+
+    def test_log_link_metadata_conflicts_and_omissions_fail(self):
+        for column, value in (("link_function", "identity"), ("distribution_family", "gamma"),
+                              ("estimation_convention", "posterior"), ("coefficient_scale", "cgi_change")):
+            features = candidates("fixed", link_function="log")
+            features.loc[0, column] = value
+            with self.subTest(column=column), self.assertRaisesRegex(ValueError, column):
+                self.compare(features=features, link_function="log")
+        with self.assertRaisesRegex(ValueError, "missing backend_version"):
+            self.compare(features=candidates("fixed", link_function="log").drop(columns="backend_version"),
+                         link_function="log")
 
     def test_wald_rejection_preserves_eligible_likelihood_with_caveat(self):
         features = candidates("random")

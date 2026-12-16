@@ -4,6 +4,7 @@ from dataclasses import asdict
 from io import StringIO
 from itertools import product
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -12,7 +13,10 @@ from patsy import dmatrices
 
 from series_models.cohort import canonical_cohort, cohort_sha256, require_same_cohort
 from series_models.fitting import FitSettings, fit_feature, fit_null, validate_feature_design, validate_null_design
-from series_models.model_spec import get_model_spec, resolve_formula_options, formula_columns
+from series_models.model_spec import (
+    RandomSexDesignConflict, get_model_spec, resolve_formula_options,
+    resolve_formula_options_by_sex, formula_columns,
+)
 from series_models.run_layout import run_configuration
 
 
@@ -93,15 +97,62 @@ def test_rank_validation_is_invariant_to_column_units_and_still_rejects_collinea
         validate_feature_design(frame.assign(E=frame.age), sex_effect="fixed", model_variant="baseline_dose")
 
 
-def test_preset_age_by_sex_can_be_explicitly_requested_with_random_sex():
+def test_random_age_by_sex_preset_remains_describable_but_is_rejected_for_fitting():
     frame = rows()
     settings = FitSettings(age_sex_interaction=True, model_variant="baseline_dose")
     spec = get_model_spec("random", data=frame, model_variant="baseline_dose", age_sex_interaction=True)
     assert spec["variance_components"] == {"sex": "0 + C(sex)"}
     assert "C(sex)[T.M]" in spec["fixed_terms"]
     assert "age:C(sex)[T.M]" in spec["fixed_terms"]
-    assert validate_feature_design(frame, model_variant="baseline_dose", age_sex_interaction=True)["n_parameters"] == 10
+    with pytest.raises(RandomSexDesignConflict, match="explicit random full/null pair"):
+        validate_feature_design(frame, model_variant="baseline_dose", age_sex_interaction=True)
     assert settings.age_sex_interaction
+
+
+def test_sex_specific_pairs_override_shared_pair_without_rewriting_terms():
+    shared = {"formula": "cgi_change ~ E + age + C(sex)", "null_formula": "cgi_change ~ age + C(sex)"}
+    args = SimpleNamespace(sex_effect="both", **shared,
+                           random_formula="cgi_change ~ E + age:C(sex)",
+                           random_null_formula="cgi_change ~ age:C(sex)")
+    resolved = resolve_formula_options_by_sex(args)
+    assert resolved["fixed"] == resolve_formula_options(**shared)
+    assert resolved["random"] == resolve_formula_options(formula=args.random_formula, null_formula=args.random_null_formula)
+    assert "C(sex)" in resolved["fixed"]["formula"]
+    assert "age:C(sex)" in resolved["random"]["formula"]
+    assert resolve_formula_options_by_sex(SimpleNamespace(sex_effect="both")) == {
+        mode: resolve_formula_options() for mode in ("fixed", "random")}
+
+
+@pytest.mark.parametrize("attributes", [
+    {"sex_effect": "both", "fixed_formula": "cgi_change ~ E"},
+    {"sex_effect": "both", "random_null_formula": "cgi_change ~ age"},
+    {"sex_effect": "fixed", "random_formula": "cgi_change ~ E", "random_null_formula": "cgi_change ~ 1"},
+    {"sex_effect": "random", "fixed_formula": "cgi_change ~ E", "fixed_null_formula": "cgi_change ~ 1"},
+    {"sex_effect": "both", "formula": "cgi_change ~ E"},
+])
+def test_incomplete_or_unselected_sex_overrides_fail(attributes):
+    with pytest.raises(ValueError):
+        resolve_formula_options_by_sex(SimpleNamespace(**attributes))
+
+
+@pytest.mark.parametrize("rhs", ["age + C(sex)", "age + sex", "age + C(sex, Sum)",
+                                  "0 + age + C(sex)", "age*C(sex)", "age + I(sex == 'M')"])
+@pytest.mark.parametrize("link", ["identity", "log"])
+def test_fixed_sex_intercept_span_is_rejected_for_random_models(rhs, link):
+    frame = rows()
+    options = {"formula": f"cgi_change ~ E + {rhs}", "null_formula": f"cgi_change ~ {rhs}"}
+    for feature, validator in ((True, validate_feature_design), (False, validate_null_design)):
+        with pytest.raises(RandomSexDesignConflict, match="fully spanned"):
+            validator(frame, sex_effect="random", link_function=link, **options)
+        assert validator(frame, sex_effect="fixed", link_function=link, **options)["design_rank"] > 0
+
+
+def test_random_group_specific_slopes_and_common_intercept_are_allowed_in_any_units():
+    options = {"formula": "cgi_change ~ E + age:C(sex)", "null_formula": "cgi_change ~ age:C(sex)"}
+    for scale in (1e-12, 1., 1e12):
+        frame = rows().assign(age=rows().age * scale)
+        assert validate_feature_design(frame, sex_effect="random", **options)["n_fixed_effects"] == 4
+        assert validate_null_design(frame, sex_effect="random", **options)["n_fixed_effects"] == 3
 
 
 def test_custom_alias_transforms_and_categorical_covariates_have_exact_designs():

@@ -162,6 +162,122 @@ def build(saved_runs, **options):
     return build_report(saved_runs.spearman, saved_runs.lmm, saved_runs.output, **options)
 
 
+def second_atlas_runs(saved_runs, tmp_path, *, atlas="second_atlas", name=None, source_hash="b" * 64):
+    """A disjoint second batch with the same outcome/field FDR families."""
+    name = name or f"{atlas}_percentile_95"
+    source = str(tmp_path / "unavailable second masters" / "clinical.csv")
+    spear_root, lmm_root = tmp_path / "second Spearman", tmp_path / "second LMM"
+    shutil.copytree(saved_runs.spearman, spear_root)
+    shutil.copytree(saved_runs.lmm, lmm_root)
+    for root, base in ((spear_root, spear_root), (lmm_root, lmm_root / "lmm")):
+        original, renamed = base / saved_runs.name, base / name
+        if original != renamed:
+            original.rename(renamed)
+        with (root / "masters.tsv").open(newline="") as stream:
+            registration = list(csv.DictReader(stream, delimiter="\t"))
+        registration[0].update(analysis=name, atlas=atlas, master_path=source)
+        write_csv(root / "masters.tsv", registration, delimiter="\t")
+    spear_dir, lmm_dir = spear_root / name, lmm_root / "lmm" / name
+    correlations = read_csv(spear_dir / "spearman.csv")
+    for row, p in zip(correlations, (.001, .8, .6, .7)):
+        row.update(p_value=str(p), p_permutation=str(p), source_master_path=source, source_master_sha256=source_hash)
+    write_csv(spear_dir / "spearman.csv", correlations)
+    manifest_path = spear_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest.update(atlas=atlas, source_master_path=source, source_master_sha256=source_hash)
+    write_json(manifest_path, manifest)
+    manifest_path = lmm_dir / "run.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest.update(analysis_name=name, atlas=atlas)
+    manifest["inputs"]["master_path"] = {"path": source, "sha256": source_hash}
+    write_json(manifest_path, manifest)
+    coefficients = read_csv(lmm_dir / "coefficients.csv")
+    for row in coefficients:
+        left = row["feature_id"] == "lh.ROI_A"
+        row["p_value"] = str((.001 if left else .8) if row["term"] == "E" else (.9 if left else .6))
+    write_csv(lmm_dir / "coefficients.csv", coefficients)
+    return SimpleNamespace(spearman=spear_root, lmm=lmm_root, name=name,
+                           spear_dir=spear_dir, lmm_dir=lmm_dir)
+
+
+def add_log_variant(saved_runs):
+    """One source master, two independent link runs, both sex treatments."""
+    folder = saved_runs.lmm_dir.with_name(saved_runs.name + "_log")
+    shutil.copytree(saved_runs.lmm_dir, folder)
+    common = dict(link_function="log", distribution_family="gaussian", fit_backend="scipy_gaussian_log_ml",
+                  backend_version="1", coefficient_scale="log_mean_cgi_change",
+                  inference_method="asymptotic_normal_wald_observed_information")
+    def metadata(row):
+        return {**common, "estimation_convention": "marginal_ml_adaptive_quadrature" if row["sex_effect_choice"] == "random" else "gaussian_ml"}
+    fits = read_csv(folder / "fit_status.csv")
+    for row in fits:
+        row.update(metadata(row), model_id=row["model_id"] + "_log", status="ok", error="",
+                   prediction_mean_basis="posterior_average_sex_effect" if row["sex_effect_choice"] == "random" else "conditional_mean",
+                   fitted_mean_min=".1", fitted_mean_max="6.2", residual_mean=".01", residual_rmse=".7", residual_min="-.5", residual_max="1",
+                   prediction_bounds_available="True", prediction_below_bound_count="0", prediction_above_bound_count="1",
+                   prediction_outside_bounds_count="1", likelihood_valid="True", inference_valid="True")
+    write_csv(folder / "fit_status.csv", fits)
+    coefficients = read_csv(folder / "coefficients.csv")
+    coefficients.extend({**row, "sex_effect_choice": "random", "model_id": "model_random"}
+                        for row in list(coefficients) if row["feature_id"] == "lh.ROI_A")
+    for row in coefficients:
+        row.update(metadata(row), model_id=row["model_id"] + "_log", estimate=".005", ci_low=".001", ci_high=".009", p_value=".01")
+    write_csv(folder / "coefficients.csv", coefficients)
+    comparisons = read_csv(folder / "aic/comparisons.csv")
+    for row in comparisons:
+        row.update(metadata(row), model_id=row["model_id"] + "_log")
+    write_csv(folder / "aic/comparisons.csv", comparisons)
+    manifest = json.loads((folder / "run.json").read_text())
+    manifest.update(analysis_name=folder.name, atlas="atlas_with_underscores", link_function="log", distribution_family="gaussian")
+    manifest["models"] = {sex: {kind: metadata({"sex_effect_choice": sex}) for kind in ("full", "null")} for sex in ("fixed", "random")}
+    write_json(folder / "run.json", manifest)
+    with (saved_runs.lmm / "masters.tsv").open(newline="") as stream:
+        rows = list(csv.DictReader(stream, delimiter="\t"))
+    write_csv(saved_runs.lmm / "analyses.tsv", [
+        {**rows[0], "link_function": "identity", "distribution_family": "gaussian"},
+        {**rows[0], "analysis": folder.name, "link_function": "log", "distribution_family": "gaussian"},
+    ], delimiter="\t")
+    return folder
+
+
+def add_formula_variants(saved_runs):
+    """Add a second fitted full/null pair to every existing link variant."""
+    path = saved_runs.lmm / "analyses.tsv"
+    with (path if path.is_file() else saved_runs.lmm / "masters.tsv").open(newline="") as stream:
+        registrations = list(csv.DictReader(stream, delimiter="\t"))
+    updated = []
+    for registry in registrations:
+        folder = saved_runs.lmm / "lmm" / registry["analysis"]
+        link = registry.get("link_function", "identity")
+        registry.update(formula_name="baseline", link_function=link, distribution_family="gaussian")
+        updated.append(registry)
+        fits = read_csv(folder / "fit_status.csv")
+        for row in fits:
+            row.setdefault("null_formula", "cgi_change ~ age")
+        write_csv(folder / "fit_status.csv", fits)
+        alternative = folder.with_name(saved_runs.name + "_adjusted" + ("_log" if link == "log" else ""))
+        shutil.copytree(folder, alternative)
+        full, null = "cgi_change ~ E + E:ef_sf + age + cgi_start", "cgi_change ~ age + cgi_start"
+        for relative in ("fit_status.csv", "coefficients.csv", "aic/comparisons.csv"):
+            rows = read_csv(alternative / relative)
+            for row in rows:
+                row.update(model_id=row["model_id"] + "_adjusted", full_formula=full, null_formula=null)
+                if relative == "coefficients.csv":
+                    row.update(estimate=".8", p_value=".02")
+            write_csv(alternative / relative, rows)
+        manifest_path = alternative / "run.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["analysis_name"] = alternative.name
+        for sex in ("fixed", "random"):
+            models = manifest.setdefault("models", {}).setdefault(sex, {})
+            models.setdefault("full", {}).update(fixed_formula=full, full_formula=full, null_formula=null)
+            models.setdefault("null", {}).update(fixed_formula=null, full_formula=full, null_formula=null)
+        write_json(manifest_path, manifest)
+        updated.append({**registry, "analysis": alternative.name, "formula_name": "adjusted"})
+    write_csv(path, updated, delimiter="\t")
+    return updated
+
+
 def test_consolidates_only_final_tables_and_keeps_every_hypothesis(saved_runs):
     manifest = build(saved_runs)
     assert manifest["counts"]["spearman_rows"] == 4
@@ -197,6 +313,79 @@ def test_failed_converged_fits_remain_visible_without_coefficient_inference(save
     assert all(set(row["terms"]) == {"E", "E:ef_sf"} for row in valid)
     estimates = {row["roi"]: row["terms"]["E"]["estimate"] for row in valid}
     assert estimates == pytest.approx({"lh.ROI_A": .1, "rh.ROI_B": .3})
+
+
+def test_per_feature_missing_results_and_subset_nulls_remain_reportable(saved_runs):
+    correlations = saved_runs.correlations
+    correlations[0].update(status="skipped", reason="all_missing_predictor", n="0", n_input="35",
+                           n_dropped="35", sample_cohort_id="empty", rho="NaN", p_value="NaN", p_permutation="NaN")
+    write_csv(saved_runs.spear_dir / "spearman.csv", correlations)
+    fits = saved_runs.fits
+    for row in fits:
+        row.update(cohort_sha256="complete", n_input="35", n_missing="0", n_dropped="0")
+    fits[1].update(cohort_sha256="subset", n_series="34", n_observations="34", n_missing="1", n_dropped="1")
+    write_csv(saved_runs.lmm_dir / "fit_status.csv", fits)
+    comparisons = saved_runs.comparisons
+    for row in comparisons:
+        row["cohort_sha256"] = "subset" if row["feature_id"] == "rh.ROI_B" else "complete"
+    reference = next(row for row in comparisons if row["is_null"] == "True" and row["sex_effect_choice"] == "fixed")
+    comparisons.append({**reference, "cohort_sha256": "subset", "n_series": "34", "n_observations": "34"})
+    write_csv(saved_runs.lmm_dir / "aic/comparisons.csv", comparisons)
+
+    manifest = build(saved_runs, fdr_method="bh")
+    assert manifest["counts"]["spearman_rows"] == 4
+    assert manifest["counts"]["lmm_aic_rows"] == 6
+    data = report_data(saved_runs.output)
+    skipped = next(row for row in data["spearman"] if row["status"] == "skipped")
+    assert skipped["reason"] == "all_missing_predictor"
+    assert skipped["rho"] is None and skipped["p_value"] is None and skipped["q_value"] is None
+    assert skipped["n"] == 0 and skipped["n_dropped"] == 35
+    partial = next(row for row in data["lmm"] if row["roi"] == "rh.ROI_B")
+    assert partial["n"] == 34 and partial["n_input"] == 35 and partial["n_missing"] == 1
+    assert partial["cohort_sha256"] == "subset"
+    assert len(read_csv(saved_runs.output / "lmm_aic.csv")) == 6
+
+
+def test_duplicate_subset_null_references_are_rejected(saved_runs):
+    rows = saved_runs.comparisons
+    reference = next(row for row in rows if row["is_null"] == "True")
+    write_csv(saved_runs.lmm_dir / "aic/comparisons.csv", [*rows, reference])
+    with pytest.raises(ValueError, match="Duplicate"):
+        build(saved_runs)
+
+
+def test_unavailable_coefficient_nan_metadata_uses_saved_model_descriptors(saved_runs):
+    fits = saved_runs.fits
+    fits[2].update(full_formula="NaN", inference_method="asymptotic_normal_wald",
+                   null_formula="cgi_change ~ age")
+    write_csv(saved_runs.lmm_dir / "fit_status.csv", fits)
+    coefficients = saved_runs.coefficients
+    template = next(row for row in coefficients if row["feature_id"] == "lh.ROI_A")
+    coefficients.append({**template, "sex_effect_choice": "random", "model_id": "model_random",
+                         "status": "unavailable", "inference_method": "NaN",
+                         "estimate": "NaN", "p_value": "NaN", "std_error": "NaN",
+                         "ci_low": "NaN", "ci_high": "NaN"})
+    write_csv(saved_runs.lmm_dir / "coefficients.csv", coefficients)
+    build(saved_runs)
+    data = report_data(saved_runs.output)
+    failed = next(row for row in data["lmm"] if row["status"] == "failed")
+    assert failed["inference_method"] == "asymptotic_normal_wald"
+    assert failed["full_formula"] != "NaN"
+    assert not failed["terms"]
+    exported = read_csv(saved_runs.output / "lmm_coefficients.csv")
+    unavailable = next(row for row in exported if row["fit_status"] == "failed")
+    assert unavailable["estimate"] == "" and unavailable["p_value"] == ""
+
+
+def test_aic_candidate_with_another_sample_cohort_is_rejected(saved_runs):
+    fits = saved_runs.fits
+    fits[0]["cohort_sha256"] = "actual"
+    write_csv(saved_runs.lmm_dir / "fit_status.csv", fits)
+    comparisons = saved_runs.comparisons
+    comparisons[0]["cohort_sha256"] = "different"
+    write_csv(saved_runs.lmm_dir / "aic/comparisons.csv", comparisons)
+    with pytest.raises(ValueError, match="cohort differs"):
+        build(saved_runs)
 
 
 def test_default_significance_uses_ordinary_p_values_not_permutations(saved_runs):
@@ -368,3 +557,468 @@ def test_regression_formula_lhs_resolves_the_saved_outcome_expression(saved_runs
     data = report_data(saved_runs.output)
     assert {row["outcome"] for row in data["lmm"]} == {"cgi_change"}
     assert {row["outcome"] for row in read_csv(saved_runs.output / "lmm_coefficients.csv")} == {"cgi_change"}
+
+
+@pytest.mark.parametrize("existing_column", [False, True])
+def test_spearman_r_squared_is_derived_from_saved_rho_without_mutating_inputs(saved_runs, existing_column):
+    path = saved_runs.spear_dir / "spearman.csv"
+    rows = read_csv(path)
+    for row, rho in zip(rows, (".4", "-.2", "0", "")):
+        row["rho"] = rho
+        if existing_column:
+            row["r_squared"] = ".99"  # A stale copied column is not authoritative.
+    write_csv(path, rows)
+    before = path.read_bytes()
+    manifest = build(saved_runs, fdr_method="bh")
+    data = report_data(saved_runs.output)
+    expected = [.4 * .4, -.2 * -.2, 0.0, None]
+    assert [row["r_squared"] for row in data["spearman"]] == expected
+    exported = read_csv(saved_runs.output / "spearman.csv")
+    assert [float(row["r_squared"]) if row["r_squared"] else None for row in exported] == expected
+    assert [row["p_value"] for row in data["spearman"]] == [.01, .20, .04, .03]
+    assert [row["p_permutation"] for row in data["spearman"]] == [.08, .90, .02, .04]
+    assert all("r_squared" not in row for row in data["lmm"])
+    assert path.read_bytes() == before
+    source = next(row for row in manifest["inputs"] if row["path"] == str(path.resolve()))
+    assert source["sha256"] == sha256(before).hexdigest()
+
+
+def test_links_coexist_with_legacy_results_and_one_matching_spearman_source(saved_runs):
+    add_log_variant(saved_runs)
+    build(saved_runs, fdr_method="bh")
+    data = report_data(saved_runs.output)
+    assert len(data["spearman"]) == 4
+    assert len(data["lmm"]) == 6
+    assert {(row["link_function"], row["sex_effect_choice"]) for row in data["lmm"]} == {
+        (link, sex) for link in ("identity", "log") for sex in ("fixed", "random")}
+    assert {row["distribution_family"] for row in data["lmm"]} == {"gaussian"}
+    assert all("link_function" not in row for row in data["spearman"])
+    assert len(data["provenance"]) == 3
+    assert {row["source_master_match"] for row in data["provenance"]} == {"matched"}
+    assert data["provenance"][0]["paired_analysis"] == saved_runs.name + ", " + saved_runs.name + "_log"
+    for filename in ("lmm_fits.csv", "lmm_coefficients.csv", "lmm_aic.csv"):
+        rows = read_csv(saved_runs.output / filename)
+        assert {row["link_function"] for row in rows} == {"identity", "log"}
+        assert {row["distribution_family"] for row in rows} == {"gaussian"}
+    legacy = next(row for row in data["lmm"] if row["fit_backend"] == "ols")
+    assert legacy["link_function"] == "identity"
+    assert legacy["backend_version"] == "legacy"
+    log = next(row for row in data["lmm"] if row["link_function"] == "log")
+    assert log["coefficient_scale"] == "log_mean_cgi_change"
+    assert log["prediction_outside_bounds_count"] == 1
+    assert log["prediction_bounds_available"] is True
+    assert log["residual_rmse"] == .7
+    assert log["inference_valid"] is True
+    # FDR includes both links; adjusting the log subset alone would give .01.
+    assert log["terms"]["E"]["q_value"] == pytest.approx(.01 * 5 / 3)
+    stability = [row for row in read_csv(saved_runs.output / "roi_stability.csv") if row["kind"] == "lmm" and row["term"] == "E"]
+    assert {row["link_function"] for row in stability} == {"identity", "log"}
+    assert all(float(row["effect_max"]) == .005 for row in stability if row["link_function"] == "log")
+    assert len([row for row in data["overview"] if row["kind"] == "lmm"]) == 4
+
+
+def test_standalone_log_analysis_uses_explicit_atlas_provenance(saved_runs):
+    from simnibs_parcel_analysis.analysis_report import build_report
+    folder = add_log_variant(saved_runs)
+    build_report(saved_runs.spear_dir, folder, saved_runs.output)
+    data = report_data(saved_runs.output)
+    assert {row["atlas"] for row in data["lmm"]} == {"atlas_with_underscores"}
+    assert {row["source_master_match"] for row in data["provenance"]} == {"matched"}
+
+
+@pytest.mark.parametrize("location", ["registry", "manifest", "fit", "coefficient", "aic", "null_aic"])
+def test_conflicting_explicit_link_metadata_fails_before_creating_report(saved_runs, location):
+    folder = add_log_variant(saved_runs)
+    if location == "registry":
+        path = saved_runs.lmm / "analyses.tsv"
+        with path.open(newline="") as stream:
+            rows = list(csv.DictReader(stream, delimiter="\t"))
+        rows[1]["link_function"] = "identity"
+        write_csv(path, rows, delimiter="\t")
+    elif location == "manifest":
+        path = folder / "run.json"
+        manifest = json.loads(path.read_text())
+        manifest["link_function"] = "identity"
+        write_json(path, manifest)
+    else:
+        path = folder / {"fit": "fit_status.csv", "coefficient": "coefficients.csv", "aic": "aic/comparisons.csv", "null_aic": "aic/comparisons.csv"}[location]
+        rows = read_csv(path)
+        index = next(i for i, row in enumerate(rows) if row.get("is_null") == "True") if location == "null_aic" else 0
+        rows[index]["link_function"] = "identity"
+        write_csv(path, rows)
+    with pytest.raises(ValueError, match="(?i)conflict"):
+        build(saved_runs)
+    assert not saved_runs.output.exists()
+
+
+def test_same_link_analysis_alias_is_still_rejected_when_links_coexist(saved_runs):
+    folder = add_log_variant(saved_runs)
+    alias = folder.with_name(folder.name + "_alias")
+    shutil.copytree(folder, alias)
+    path = saved_runs.lmm / "analyses.tsv"
+    with path.open(newline="") as stream:
+        rows = list(csv.DictReader(stream, delimiter="\t"))
+    rows.append({**rows[1], "analysis": alias.name})
+    write_csv(path, rows, delimiter="\t")
+    with pytest.raises(ValueError, match="(?i)duplicate"):
+        build(saved_runs)
+
+
+def test_unknown_legacy_backend_cannot_silently_infer_identity(saved_runs):
+    path = saved_runs.lmm_dir / "fit_status.csv"
+    rows = read_csv(path)
+    rows[0]["fit_backend"] = "unrecognized_model"
+    write_csv(path, rows)
+    with pytest.raises(ValueError, match="Missing link_function"):
+        build(saved_runs)
+
+
+def test_numeric_backend_versions_from_csv_match_the_saved_specification(saved_runs):
+    folder = add_log_variant(saved_runs)
+    path = folder / "fit_status.csv"
+    rows = read_csv(path)
+    for row in rows:
+        row["backend_version"] = "1.0"
+    write_csv(path, rows)
+    build(saved_runs)
+    assert {row["backend_version"] for row in report_data(saved_runs.output)["lmm"] if row["link_function"] == "log"} == {"1"}
+
+
+def test_standalone_log_suffix_infers_atlas_when_explicit_label_is_absent(saved_runs):
+    from simnibs_parcel_analysis.analysis_report import build_report
+    folder = add_log_variant(saved_runs)
+    path = folder / "run.json"
+    manifest = json.loads(path.read_text())
+    manifest.pop("atlas")
+    write_json(path, manifest)
+    build_report(saved_runs.spear_dir, folder, saved_runs.output)
+    data = report_data(saved_runs.output)
+    assert {row["atlas"] for row in data["lmm"]} == {"atlas_with_underscores"}
+    assert {row["source_master_match"] for row in data["provenance"]} == {"matched"}
+
+
+def test_legacy_reml_is_inferred_from_explicit_saved_fit_method(saved_runs):
+    path = saved_runs.lmm_dir / "fit_status.csv"
+    rows = read_csv(path)
+    random = next(row for row in rows if row["sex_effect_choice"] == "random")
+    random.update(fit_method="REML", reml="True")
+    write_csv(path, rows)
+    build(saved_runs)
+    data = report_data(saved_runs.output)
+    random = next(row for row in data["lmm"] if row["sex_effect_choice"] == "random")
+    assert random["estimation_convention"] == "gaussian_reml"
+    # A missing estimation method remains unknown instead of being called ML.
+    assert {row["estimation_convention"] for row in data["lmm"] if row["sex_effect_choice"] == "fixed"} == {"unknown"}
+
+
+@pytest.mark.parametrize("conflict", [{"reml": "False"}, {"estimation_convention": "gaussian_ml"}])
+def test_conflicting_legacy_reml_metadata_is_rejected(saved_runs, conflict):
+    path = saved_runs.lmm_dir / "fit_status.csv"
+    rows = read_csv(path)
+    random = next(row for row in rows if row["sex_effect_choice"] == "random")
+    random.update({"fit_method": "REML", "reml": "True", **conflict})
+    write_csv(path, rows)
+    with pytest.raises(ValueError, match="(?i)conflict"):
+        build(saved_runs)
+
+
+@pytest.mark.parametrize("blank", ["", "\n", "\ufeff\n\n"])
+def test_all_failed_runs_with_blank_coefficients_remain_visible_and_hashed(saved_runs, blank):
+    path = saved_runs.lmm_dir / "fit_status.csv"
+    fits = read_csv(path)
+    for row in fits:
+        row.update(status="failed", error="Coefficient inference unavailable", converged="True")
+    write_csv(path, fits)
+    coefficients = saved_runs.lmm_dir / "coefficients.csv"
+    coefficients.write_text(blank, encoding="utf-8")
+    manifest = build(saved_runs)
+    data = report_data(saved_runs.output)
+    assert len(data["lmm"]) == 3
+    assert all(row["status"] == "failed" and row["converged"] is True and not row["terms"] for row in data["lmm"])
+    assert manifest["counts"]["lmm_coefficient_rows"] == 0
+    assert sum(row["n_failed"] for row in data["overview"] if row["kind"] == "lmm") == 3
+    source = next(row for row in manifest["inputs"] if row["path"] == str(coefficients.resolve()))
+    assert source["sha256"] == sha256(coefficients.read_bytes()).hexdigest()
+    assert source["bytes"] == coefficients.stat().st_size
+
+
+@pytest.mark.parametrize("malformed", ["term,term\n", " \n", "term,estimate\nE,.2,extra\n", "junk\n"])
+def test_nonempty_malformed_coefficient_tables_are_still_rejected(saved_runs, malformed):
+    (saved_runs.lmm_dir / "coefficients.csv").write_text(malformed, encoding="utf-8")
+    with pytest.raises(ValueError, match="(?i)CSV"):
+        build(saved_runs)
+    assert not saved_runs.output.exists()
+
+
+def test_named_formulas_coexist_across_links_and_sex_without_pooling_stability(saved_runs):
+    add_log_variant(saved_runs)
+    add_formula_variants(saved_runs)
+    build(saved_runs, fdr_method="bh")
+    data = report_data(saved_runs.output)
+    assert len(data["spearman"]) == 4
+    assert len(data["lmm"]) == 12
+    assert {(row["formula_name"], row["link_function"], row["sex_effect_choice"]) for row in data["lmm"]} == {
+        (formula, link, sex) for formula in ("baseline", "adjusted") for link in ("identity", "log") for sex in ("fixed", "random")}
+    assert {row["source_master_match"] for row in data["provenance"]} == {"matched"}
+    assert all(row["full_formula"] and row["null_formula"] for row in data["lmm"])
+    for name in ("lmm_fits.csv", "lmm_coefficients.csv", "lmm_aic.csv", "overview.csv", "roi_stability.csv"):
+        rows = read_csv(saved_runs.output / name)
+        assert {row["formula_name"] for row in rows if row.get("kind") != "spearman"} == {"baseline", "adjusted"}
+    stability = [row for row in read_csv(saved_runs.output / "roi_stability.csv") if row["kind"] == "lmm" and row["term"] == "E"]
+    assert len(stability) == 12
+    assert all(row["n_configurations"] == "1" for row in stability)
+    assert {float(row["effect_max"]) for row in stability if row["formula_name"] == "adjusted" and row["n_valid"] != "0"} == {.8}
+    baseline_log = next(row for row in data["lmm"] if row["formula_name"] == "baseline" and row["link_function"] == "log")
+    assert baseline_log["terms"]["E"]["q_value"] == pytest.approx(.025)  # Complete family includes both formulas.
+    provenance = [row for row in data["provenance"] if row["kind"] == "lmm"]
+    assert {row["formula_name"] for row in provenance} == {"baseline", "adjusted"}
+    assert all(row["model_formulas"] for row in provenance)
+
+
+def test_formula_metadata_uses_actual_saved_specs_before_requested_cli_text(saved_runs):
+    manifest_path = saved_runs.lmm_dir / "run.json"
+    manifest = json.loads(manifest_path.read_text())
+    full, null = "cgi_change ~ E + age + cgi_start", "cgi_change ~ age + cgi_start"
+    manifest["arguments"].update(formula="cgi_change~E+age+cgi_baseline", null_formula="cgi_change~age+cgi_baseline")
+    manifest["models"] = {sex: {"full": {"fixed_formula": full}, "null": {"fixed_formula": null}} for sex in ("fixed", "random")}
+    write_json(manifest_path, manifest)
+    path = saved_runs.lmm_dir / "fit_status.csv"
+    rows = read_csv(path)
+    for row in rows:
+        row.pop("full_formula", None)
+    write_csv(path, rows)
+    build(saved_runs)
+    assert {row["full_formula"] for row in report_data(saved_runs.output)["lmm"]} == {full}
+    assert {row["null_formula"] for row in report_data(saved_runs.output)["lmm"]} == {null}
+
+
+def test_conflicting_formula_names_are_rejected(saved_runs):
+    add_formula_variants(saved_runs)
+    path = saved_runs.lmm_dir / "run.json"
+    manifest = json.loads(path.read_text())
+    manifest["formula_name"] = "different_label"
+    write_json(path, manifest)
+    with pytest.raises(ValueError, match="Conflicting regression formula_name"):
+        build(saved_runs)
+
+
+@pytest.mark.parametrize("encoded,expected", [("1.0", True), ("0.0", False), (1.0, True), (0.0, False),
+                                             ("", None), ("nan", None), (".5", None), ("1.0000000000000000001", None)])
+def test_optional_boolean_csv_flags_accept_exact_zero_one_only(encoded, expected):
+    from simnibs_parcel_analysis.analysis_report import boolean
+    assert boolean(encoded) is expected
+
+
+def test_unavailable_inference_is_split_by_convergence_without_publishing_invalid_coefficients(saved_runs):
+    folder = add_log_variant(saved_runs)
+    path = folder / "fit_status.csv"
+    rows = read_csv(path)
+    rows[0].update(status="failed", converged="0.0", likelihood_valid="0.0", inference_valid="0.0",
+                   sex_variance_boundary="1.0", error_type="NumericalFitError", error="Optimizer score tolerance not met",
+                   optimizer_success="1.0", validated_convergence="0.0", optimizer_polish_attempts="3",
+                   optimizer_polish_iterations="2", optimizer_polish_total_iterations="5", projected_score=".001",
+                   optimizer_method="L-BFGS-B", optimizer_polish_message="Projected score remains too large")
+    rows[1].update(status="failed", converged="", likelihood_valid="", inference_valid="0.0",
+                   sex_variance_boundary="", error_type="LegacyUnknown", error="Saved convergence unavailable")
+    rows[2].update(status="failed", converged="1.0", likelihood_valid="1.0", inference_valid="0.0",
+                   sex_variance="0", sex_variance_boundary="1.0", any_variance_boundary="1.0",
+                   random_effects_covariance_singular="1.0", error_type="InferenceUnavailable", error="Variance boundary",
+                   optimizer_success="1.0", validated_convergence="1.0", boundary_candidate_selected="1.0",
+                   boundary_kkt_valid="1.0", boundary_variance_score="-2.5")
+    write_csv(path, rows)
+    manifest = build(saved_runs, fdr_method="bh")
+    data = report_data(saved_runs.output)
+    expected = {"n_converged_without_wald": 2, "n_not_converged": 1, "n_convergence_unknown": 1}
+    assert data["summary"]["inference_diagnostics"] == expected
+    assert manifest["inference_diagnostics"] == expected
+    assert any("2 converged, 1 did not converge, 1 have unknown convergence" in warning for warning in manifest["warnings"])
+    assert sum(row["n_fits"] for row in manifest["inference_failure_reasons"]) == 4
+    assert any(row["error_type"] == "InferenceUnavailable" and row["error"] == "Variance boundary"
+               for row in manifest["inference_failure_reasons"])
+    logarithmic = [row for row in data["lmm"] if row["link_function"] == "log"]
+    assert all(row["status"] == "failed" and row["terms"] == {} for row in logarithmic)
+    boundary = next(row for row in logarithmic if row["sex_effect_choice"] == "random")
+    assert boundary["converged"] and boundary["likelihood_valid"] and not boundary["inference_valid"]
+    assert boundary["sex_variance_boundary"] and boundary["boundary_kkt_valid"]
+    assert boundary["boundary_variance_score"] == -2.5
+    optimizer = next(row for row in logarithmic if row["error_type"] == "NumericalFitError")
+    assert optimizer["optimizer_success"] is True and optimizer["validated_convergence"] is False
+    assert optimizer["optimizer_polish_attempts"] == 3
+    assert optimizer["optimizer_polish_iterations"] == 2 and optimizer["optimizer_polish_total_iterations"] == 5
+    assert optimizer["projected_score"] == .001
+    assert optimizer["optimizer_method"] == "L-BFGS-B"
+    assert optimizer["optimizer_polish_message"] == "Projected score remains too large"
+    # Invalid saved coefficient rows remain inspectable in full exports but
+    # never enter the embedded inference or FDR families.
+    coefficients = read_csv(saved_runs.output / "lmm_coefficients.csv")
+    assert all(row["q_value"] == "" for row in coefficients if row["link_function"] == "log")
+    overview = [row for row in data["overview"] if row["kind"] == "lmm"]
+    assert {name: sum(row[name] for row in overview) for name in expected} == expected
+    assert sum(row["n_failed"] for row in overview) == 4
+
+
+def test_log_backend_versions_one_and_two_coexist_without_metadata_conflicts(saved_runs):
+    original = add_log_variant(saved_runs)
+    newer = original.with_name(original.name + "_v2")
+    shutil.copytree(original, newer)
+    for relative in ("fit_status.csv", "coefficients.csv", "aic/comparisons.csv"):
+        rows = read_csv(newer / relative)
+        for row in rows:
+            row.update(backend_version="2.0", model_id=row["model_id"] + "_v2")
+        write_csv(newer / relative, rows)
+    path = newer / "run.json"
+    manifest = json.loads(path.read_text())
+    manifest.update(analysis_name=newer.name, backend_version="2")
+    for models in manifest["models"].values():
+        for spec in models.values():
+            spec["backend_version"] = "2"
+    write_json(path, manifest)
+    path = saved_runs.lmm / "analyses.tsv"
+    with path.open(newline="") as stream:
+        rows = list(csv.DictReader(stream, delimiter="\t"))
+    rows.append({**rows[1], "analysis": newer.name})
+    write_csv(path, rows, delimiter="\t")
+    build(saved_runs)
+    data = report_data(saved_runs.output)
+    assert {row["backend_version"] for row in data["lmm"] if row["link_function"] == "log"} == {"1", "2"}
+    assert {row["source_master_match"] for row in data["provenance"]} == {"matched"}
+
+
+def test_conflicting_log_backend_versions_still_fail(saved_runs):
+    folder = add_log_variant(saved_runs)
+    path = folder / "fit_status.csv"
+    rows = read_csv(path)
+    rows[0]["backend_version"] = "2.0"
+    write_csv(path, rows)
+    with pytest.raises(ValueError, match="Conflicting regression backend_version"):
+        build(saved_runs)
+
+
+@pytest.mark.parametrize("random_formula", ["cgi_change ~ E + age", None])
+def test_sex_specific_formula_fallback_takes_precedence_over_shared_legacy_text(saved_runs, random_formula):
+    path = saved_runs.lmm_dir / "fit_status.csv"
+    rows = read_csv(path)
+    for row in rows:
+        row.pop("full_formula", None)
+    write_csv(path, rows)
+    path = saved_runs.lmm_dir / "run.json"
+    manifest = json.loads(path.read_text())
+    manifest["formula_options"] = {"formula": "cgi_change ~ shared_wrong_formula", "null_formula": "cgi_change ~ shared_wrong_null"}
+    manifest["arguments"].update(formula="cgi_change ~ legacy_wrong_formula", null_formula="cgi_change ~ legacy_wrong_null")
+    manifest["formula_options_by_sex"] = {
+        "fixed": {"formula": "cgi_change ~ E + age + C(sex)", "null_formula": "cgi_change ~ age + C(sex)"},
+        "random": {"formula": random_formula, "null_formula": "cgi_change ~ age" if random_formula else None},
+    }
+    write_json(path, manifest)
+    build(saved_runs)
+    data = report_data(saved_runs.output)
+    fixed = next(row for row in data["lmm"] if row["sex_effect_choice"] == "fixed")
+    random = next(row for row in data["lmm"] if row["sex_effect_choice"] == "random")
+    assert fixed["full_formula"] == "cgi_change ~ E + age + C(sex)"
+    assert fixed["null_formula"] == "cgi_change ~ age + C(sex)"
+    assert random["full_formula"] == (random_formula or "")
+    assert random["null_formula"] == ("cgi_change ~ age" if random_formula else "")
+
+
+@pytest.mark.parametrize("method", ["bh", "by"])
+def test_multiple_saved_runs_combine_counts_sources_and_global_fdr(saved_runs, tmp_path, method):
+    from simnibs_parcel_analysis.analysis_report import build_report
+    second = second_atlas_runs(saved_runs, tmp_path)
+    manifest = build_report([str(saved_runs.spearman), second.spearman],
+                            (saved_runs.lmm, str(second.lmm)), saved_runs.output, fdr_method=method)
+    assert manifest["counts"]["spearman_rows"] == 8
+    assert manifest["counts"]["lmm_fit_rows"] == 6
+    assert manifest["counts"]["lmm_coefficient_rows"] == 8
+    assert manifest["counts"]["lmm_aic_rows"] == 10
+    assert manifest["spearman_runs"] == [str(saved_runs.spearman.resolve()), str(second.spearman.resolve())]
+    assert manifest["lmm_runs"] == [str(saved_runs.lmm.resolve()), str(second.lmm.resolve())]
+    assert manifest["spearman_run"] == "; ".join(manifest["spearman_runs"])
+    assert manifest["lmm_run"] == "; ".join(manifest["lmm_runs"])
+    data = report_data(saved_runs.output)
+    assert data["summary"]["spearman_runs"] == manifest["spearman_runs"]
+    assert data["summary"]["lmm_runs"] == manifest["lmm_runs"]
+    assert {row["atlas"] for row in data["spearman"]} == {"atlas_with_underscores", "second_atlas"}
+    assert {row["atlas"] for row in data["lmm"]} == {"atlas_with_underscores", "second_atlas"}
+    assert len(data["provenance"]) == 4
+    assert {row["source_master_match"] for row in data["provenance"]} == {"matched"}
+    for root in (saved_runs.spearman, second.spearman, saved_runs.lmm, second.lmm):
+        assert any(Path(record["path"]).is_relative_to(root) for record in manifest["inputs"])
+    # Across both atlases, the Spearman family is [.001,.01,.03,.04,.2,.6,.7,.8].
+    # These are manually calculated step-up BH values, with BY's harmonic factor.
+    spear_factor = 1 if method == "bh" else sum(1 / i for i in range(1, 9))
+    expected = {.001: .008, .01: .04, .03: .08, .04: .08, .2: .32, .6: .8, .7: .8, .8: .8}
+    for row in read_csv(saved_runs.output / "spearman.csv"):
+        assert float(row["q_value"]) == pytest.approx(min(1, expected[float(row["p_value"])] * spear_factor))
+    # E's regression family is [.001,.04,.04,.8], regardless of atlas/run root.
+    coefficient_factor = 1 if method == "bh" else sum(1 / i for i in range(1, 5))
+    coefficients = read_csv(saved_runs.output / "lmm_coefficients.csv")
+    original_E = [row for row in coefficients if row["analysis"] == saved_runs.name and row["term"] == "E"]
+    assert len(original_E) == 2
+    assert all(float(row["q_value"]) == pytest.approx((.04 * 4 / 3) * coefficient_factor) for row in original_E)
+
+
+def test_multiple_runs_preserve_per_atlas_master_mismatches_as_warnings(saved_runs, tmp_path):
+    from simnibs_parcel_analysis.analysis_report import build_report
+    second = second_atlas_runs(saved_runs, tmp_path)
+    path = second.lmm_dir / "run.json"
+    manifest = json.loads(path.read_text())
+    manifest["inputs"]["master_path"].update(path="/unavailable/binned_age/clinical.csv", sha256="c" * 64)
+    write_json(path, manifest)
+    result = build_report([saved_runs.spearman, second.spearman], [saved_runs.lmm, second.lmm], saved_runs.output)
+    provenance = result["master_provenance"]
+    assert {row["source_master_match"] for row in provenance if row["atlas"] == "atlas_with_underscores"} == {"matched"}
+    assert {row["source_master_match"] for row in provenance if row["atlas"] == "second_atlas"} == {"mismatch"}
+    assert any("Source master mismatch for second_atlas" in warning for warning in result["warnings"])
+    assert result["counts"]["spearman_rows"] == 8
+    assert result["counts"]["lmm_fit_rows"] == 6
+
+
+@pytest.mark.parametrize("kind", ["spearman", "lmm"])
+@pytest.mark.parametrize("alias", ["parent_segments", "symlink"])
+def test_repeated_canonical_run_roots_fail_before_report_creation(saved_runs, tmp_path, kind, alias):
+    from simnibs_parcel_analysis.analysis_report import build_report
+    root = getattr(saved_runs, kind)
+    if alias == "symlink":
+        alternative = tmp_path / "alias directory"
+        alternative.symlink_to(root, target_is_directory=True)
+    else:
+        alternative = root / ".." / root.name
+    with pytest.raises(ValueError, match=f"Duplicate {kind} run directory"):
+        build_report([root, alternative] if kind == "spearman" else None,
+                     [root, alternative] if kind == "lmm" else None, saved_runs.output)
+    assert not saved_runs.output.exists()
+
+
+@pytest.mark.parametrize("kind", ["spearman", "lmm"])
+def test_distinct_run_roots_cannot_reuse_an_analysis_name(saved_runs, tmp_path, kind):
+    from simnibs_parcel_analysis.analysis_report import build_report
+    second = second_atlas_runs(saved_runs, tmp_path, name=saved_runs.name)
+    roots = [getattr(saved_runs, kind), getattr(second, kind)]
+    with pytest.raises(ValueError, match=f"Duplicate {kind} analysis name across run directories"):
+        build_report(roots if kind == "spearman" else None, roots if kind == "lmm" else None, saved_runs.output)
+    assert not saved_runs.output.exists()
+
+
+@pytest.mark.parametrize("kind", ["spearman", "lmm"])
+def test_cross_root_hypothesis_aliases_remain_rejected(saved_runs, tmp_path, kind):
+    from simnibs_parcel_analysis.analysis_report import build_report
+    second = second_atlas_runs(saved_runs, tmp_path, atlas="atlas_with_underscores",
+                               name="renamed_same_hypotheses", source_hash="a" * 64)
+    roots = [getattr(saved_runs, kind), getattr(second, kind)]
+    with pytest.raises(ValueError, match="Duplicate cross-analysis"):
+        build_report(roots if kind == "spearman" else None, roots if kind == "lmm" else None, saved_runs.output)
+    assert not saved_runs.output.exists()
+
+
+@pytest.mark.parametrize("sequences", [False, True])
+def test_single_run_provenance_fields_remain_compatible(saved_runs, sequences):
+    from simnibs_parcel_analysis.analysis_report import build_report
+    spear = [saved_runs.spearman] if sequences else str(saved_runs.spearman)
+    lmm = (str(saved_runs.lmm),) if sequences else saved_runs.lmm
+    result = build_report(spear, lmm, saved_runs.output)
+    assert result["spearman_run"] == str(saved_runs.spearman.resolve())
+    assert result["lmm_run"] == str(saved_runs.lmm.resolve())
+    assert result["spearman_runs"] == [result["spearman_run"]]
+    assert result["lmm_runs"] == [result["lmm_run"]]
+    assert result["counts"]["spearman_rows"] == 4
+    assert result["counts"]["lmm_fit_rows"] == 3

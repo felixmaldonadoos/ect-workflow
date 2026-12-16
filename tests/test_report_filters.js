@@ -30,9 +30,11 @@ function fixture() {
     make(2, {value_type:'raw', rho:.3, p_value:.04, p_permutation:.2, q_value:null, q_permutation:null}),
     make(3, {value_type:'raw', rho:-.1, p_value:.03, p_permutation:.03, q_value:null, q_permutation:null}),
   ];
+  spearman.forEach(row=>row.r_squared=row.rho*row.rho);
   const coefficient = (estimate, p) => ({estimate, p_value:p, q_value:null, std_error:.1, ci_low:estimate-.2, ci_high:estimate+.2});
   const fit = (index, sex, status, p, interactionP) => make(index, {
     sex_effect_choice:sex, status, converged:true, fit_backend:sex==='fixed'?'ols':'mixedlm',
+    link_function:'identity', distribution_family:'gaussian', coefficient_scale:'cgi_change', backend_version:'legacy',
     terms:status==='ok'?{'E':coefficient(.2,p),'E:ef_sf':coefficient(.001,interactionP)}:{},
     error:status==='ok'?'':'Invalid fixed-effect covariance', warnings:'', aic_eligible:true,
     aic_provisional:sex==='random', aic_comparison_available:true, delta_aic_vs_null:-1,
@@ -51,6 +53,7 @@ function fixture() {
   const overview = [...grouped.entries()].map(([key,rows])=>{
     const [kind,analysis,sex]=JSON.parse(key);
     return {kind,analysis,atlas:rows[0].atlas,roi_statistic:rows[0].roi_statistic,sex_effect_choice:sex,
+      link_function:kind==='lmm'?'identity':'',distribution_family:kind==='lmm'?'gaussian':'',
       n_results:rows.length,n_valid:rows.filter(r=>kind==='spearman'||r.status==='ok').length,
       n_failed:rows.filter(r=>kind==='lmm'&&r.status!=='ok').length,significance_term:kind==='spearman'?'rho':'E',
       n_significant:rows.filter(r=>kind==='spearman'?r.p_value<=.05:r.terms.E&&r.terms.E.p_value<=.05).length,
@@ -123,7 +126,9 @@ function boot(data=fixture()) {
       .map(row=>[...row[1].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g)].map(cell=>strip(cell[1]))))
       .map(cells=>({analysis:cells[0],kind:cells[1],sex:cells[2],results:Number(cells[3].replaceAll(',','')),
         valid:Number(cells[4].replaceAll(',','')),failed:Number(cells[5].replaceAll(',','')),term:cells[6],
-        significant:Number(cells[7].replaceAll(',','')),cells}));
+        significant:Number(cells[7].replaceAll(',','')),link:cells[15],family:cells[16],
+        convergedWithoutWald:Number(cells[17].replaceAll(',','')),notConverged:Number(cells[18].replaceAll(',','')),
+        convergenceUnknown:Number(cells[19].replaceAll(',','')),cells}));
   }
   return {get,set,click,inventory,downloads,controls:sidebar,data};
 }
@@ -226,7 +231,207 @@ test('provenance disables inapplicable controls and returning to overview reenab
   assert.ok(app.controls.every(control=>control.disabled),'Every sidebar input/select should be disabled on provenance');
   assert.match(app.get('filter-scope').textContent+' '+app.get('filter-scope').innerHTML,/provenance|complete run|unfiltered/i);
   app.click('tab-overview');
-  for(const id of ['filter-atlas','filter-sex','alpha','lmm-term','spearman-p'])assert.equal(app.get(id).disabled,false,id);
+  for(const id of ['filter-atlas','filter-sex','filter-link','alpha','lmm-term','spearman-p'])assert.equal(app.get(id).disabled,false,id);
+});
+
+function linkFixture(){
+  const data=fixture();
+  data.lmm.push(...data.lmm.map(row=>({...row,analysis:row.analysis+'_log',link_function:'log',fit_backend:'scipy_gaussian_log_ml',
+    backend_version:'1',coefficient_scale:'log_mean_cgi_change',
+    terms:Object.fromEntries(Object.entries(row.terms).map(([term,value])=>[term,{...value,estimate:.002,ci_low:.001,ci_high:.003}]))})));
+  data.overview.push(...data.overview.filter(row=>row.kind==='lmm').map(row=>({...row,analysis:row.analysis+'_log',link_function:'log'})));
+  return data;
+}
+
+test('link and sex selectors update inventory and exports without filtering Spearman',()=>{
+  const app=boot(linkFixture());
+  assert.equal(sum(kind(app.inventory(),'lmm')),10);
+  app.set('filter-link','log');
+  assert.equal(sum(kind(app.inventory(),'spearman')),4);
+  assert.equal(sum(kind(app.inventory(),'lmm')),5);
+  assert.ok(kind(app.inventory(),'lmm').every(row=>row.link==='log'&&row.family==='gaussian'));
+  app.set('filter-sex','random');
+  assert.equal(sum(kind(app.inventory(),'lmm')),2);
+  app.set('lmm-term','E:ef_sf');
+  app.set('alpha','0.02','input');
+  app.set('significant-only',true);
+  assert.equal(sum(kind(app.inventory(),'lmm')),1);
+  app.click('export-overview');
+  assert.match(app.downloads[0].csv,/link_function/);
+  assert.match(app.downloads[0].csv,/log/);
+  assert.doesNotMatch(app.downloads[0].csv,/identity/);
+  app.click('tab-lmm');
+  assert.match(app.get('lmm-results').innerHTML,/1 rows/);
+  app.click('export-lmm');
+  assert.match(app.downloads[1].csv,/log_mean_cgi_change/);
+  app.click('reset-filters');
+  assert.equal(app.get('filter-link').value,'');
+  app.click('tab-overview');
+  assert.equal(sum(kind(app.inventory(),'lmm')),10);
+});
+
+test('regression matrices retain separate family/link scales and export descriptors',()=>{
+  const app=boot(linkFixture());
+  app.set('filter-atlas','atlas_A');
+  app.click('tab-matrix');
+  assert.equal(app.get('filter-link').disabled,true);
+  app.set('matrix-kind','lmm');
+  assert.equal(app.get('filter-link').disabled,false);
+  const html=app.get('matrix-results').innerHTML;
+  assert.equal((html.match(/class="matrix-facet"/g)||[]).length,2);
+  assert.match(html,/data-link="identity"/);
+  assert.match(html,/data-link="log"/);
+  assert.match(html,/log-mean CGI change/);
+  assert.match(html,/0\.2<\/span>/);
+  assert.match(html,/0\.002<\/span>/);
+  assert.doesNotMatch(html,/duplicate cells/);
+  app.click('export-matrix');
+  assert.match(app.downloads[0].csv,/link_function/);
+  assert.match(app.downloads[0].csv,/identity/);
+  assert.match(app.downloads[0].csv,/log/);
+  app.set('filter-link','log');
+  assert.equal((app.get('matrix-results').innerHTML.match(/class="matrix-facet"/g)||[]).length,1);
+  app.click('export-matrix');
+  assert.doesNotMatch(app.downloads[1].csv,/identity/);
+  app.set('matrix-kind','spearman');
+  assert.equal(app.get('filter-link').disabled,true);
+  assert.match(app.get('matrix-count').textContent,/3 configurations/);
+  app.click('tab-spearman');
+  assert.equal(app.get('filter-link').disabled,true);
+  app.click('tab-provenance');
+  assert.equal(app.get('filter-link').disabled,true);
+});
+
+test('ROI dialogs keep all link configurations and use separate forest axes',()=>{
+  const app=boot(linkFixture());
+  app.set('filter-link','log');
+  app.click('tab-lmm');
+  const inspect=app.get('lmm-results').querySelectorAll('[data-detail-index]')[0];
+  assert.ok(inspect);
+  inspect.click();
+  const html=app.get('roi-dialog-body').innerHTML;
+  assert.equal((html.match(/class="svg-forest"/g)||[]).length,2);
+  assert.match(html,/gaussian \/ identity link/);
+  assert.match(html,/gaussian \/ log link/);
+  assert.match(html,/log_mean_cgi_change/);
+  app.click('export-roi-lmm');
+  assert.match(app.downloads[0].csv,/identity/);
+  assert.match(app.downloads[0].csv,/log/);
+});
+
+function flatCsv(csv){
+  const [header,...lines]=csv.replace(/^\ufeff/,'').trimEnd().split('\r\n');
+  const keys=header.split(',');
+  return lines.map(line=>Object.fromEntries(line.split(',').map((value,index)=>[keys[index],value])));
+}
+
+test('Spearman r_squared is visible and survives filtered ROI and matrix exports',()=>{
+  const app=boot();
+  app.click('tab-spearman');
+  app.set('filter-values','scaled');
+  assert.match(app.get('spearman-results').innerHTML,/r_squared/);
+  assert.match(app.get('spearman-results').innerHTML,/>0\.04<\/td>/);
+  app.click('export-spearman');
+  let rows=flatCsv(app.downloads[0].csv);
+  assert.equal(rows.length,1);
+  assert.equal(Number(rows[0].rho),-.2);
+  assert.equal(Number(rows[0].r_squared),-.2*-.2);
+  app.get('spearman-results').querySelectorAll('[data-detail-index]')[0].click();
+  assert.match(app.get('roi-dialog-body').innerHTML,/r_squared/);
+  app.click('export-roi-spearman');
+  rows=flatCsv(app.downloads[1].csv);
+  assert.equal(Number(rows[0].r_squared),-.2*-.2);
+  app.set('filter-atlas','atlas_A');
+  app.click('tab-matrix');
+  // Colors and the exported effect retain signed rho, not its square.
+  assert.match(app.get('matrix-results').innerHTML,/background:rgb\(212,227,237\)/);
+  app.click('export-matrix');
+  rows=flatCsv(app.downloads[2].csv);
+  assert.equal(rows.length,1);
+  assert.equal(Number(rows[0].effect),-.2);
+  assert.equal(Number(rows[0].r_squared),-.2*-.2);
+});
+
+test('Spearman r_squared exports zero and leaves unavailable associations blank',()=>{
+  const data=fixture();
+  Object.assign(data.spearman[0],{rho:0,r_squared:0});
+  Object.assign(data.spearman[1],{rho:null,r_squared:null});
+  const app=boot(data);
+  app.click('tab-spearman');
+  app.click('export-spearman');
+  const rows=flatCsv(app.downloads[0].csv);
+  const zero=rows.find(row=>row.roi==='lh.A'&&row.roi_statistic==='mean');
+  const unavailable=rows.find(row=>row.roi==='rh.B');
+  assert.equal(zero.rho,'0');
+  assert.equal(zero.r_squared,'0');
+  assert.equal(unavailable.rho,'');
+  assert.equal(unavailable.r_squared,'');
+});
+
+test('named regression formulas stay distinct and labeled in tables matrices forests and exports',()=>{
+  const data=fixture();
+  data.lmm.forEach(row=>Object.assign(row,{formula_name:'baseline',full_formula:'cgi_change ~ E + age',null_formula:'cgi_change ~ age'}));
+  data.lmm.push(...data.lmm.map(row=>({...row,analysis:row.analysis+'_adjusted',formula_name:'adjusted',
+    full_formula:'cgi_change ~ E + age + cgi_start',null_formula:'cgi_change ~ age + cgi_start'})));
+  const app=boot(data);
+  app.click('tab-lmm');
+  assert.match(app.get('lmm-results').innerHTML,/Formula/);
+  assert.match(app.get('lmm-results').innerHTML,/>baseline<\/td>/);
+  assert.match(app.get('lmm-results').innerHTML,/>adjusted<\/td>/);
+  app.click('export-lmm');
+  assert.match(app.downloads[0].csv,/formula_name/);
+  assert.match(app.downloads[0].csv,/full_formula/);
+  assert.match(app.downloads[0].csv,/baseline/);
+  assert.match(app.downloads[0].csv,/adjusted/);
+  app.get('lmm-results').querySelectorAll('[data-detail-index]')[0].click();
+  const forest=app.get('roi-dialog-body').innerHTML;
+  assert.match(forest,/baseline · mean/);
+  assert.match(forest,/adjusted · mean/);
+  app.set('filter-atlas','atlas_A');
+  app.click('tab-matrix');
+  app.set('matrix-kind','lmm');
+  const matrix=app.get('matrix-results').innerHTML;
+  assert.match(matrix,/formula baseline/);
+  assert.match(matrix,/formula adjusted/);
+  assert.doesNotMatch(matrix,/duplicate cells/);
+  app.click('export-matrix');
+  const rows=flatCsv(app.downloads[1].csv);
+  assert.equal(rows.length,6);
+  assert.deepEqual([...new Set(rows.map(row=>row.formula_name))].sort(),['adjusted','baseline']);
+  assert.ok(rows.filter(row=>row.formula_name==='adjusted').every(row=>row.full_formula==='cgi_change ~ E + age + cgi_start'));
+  assert.ok(rows.filter(row=>row.formula_name==='baseline').every(row=>row.null_formula==='cgi_change ~ age'));
+});
+
+test('unavailable Wald counts distinguish convergence and update with regression filters',()=>{
+  const data=linkFixture();
+  Object.assign(data.lmm[5],{status:'failed',converged:true,likelihood_valid:true,inference_valid:false,
+    sex_variance_boundary:true,validated_convergence:true,terms:{},error:'Variance boundary'});
+  Object.assign(data.lmm[6],{status:'failed',converged:false,likelihood_valid:false,inference_valid:false,
+    sex_variance_boundary:true,optimizer_success:true,terms:{},error:'Score tolerance not met'});
+  Object.assign(data.lmm[7],{status:'failed',converged:null,inference_valid:null,terms:{},error:'Legacy convergence unavailable'});
+  const app=boot(data);
+  const counts=()=>{const rows=kind(app.inventory(),'lmm');return [sum(rows,'convergedWithoutWald'),sum(rows,'notConverged'),sum(rows,'convergenceUnknown')];};
+  assert.deepEqual(counts(),[2,1,1]);
+  assert.match(app.get('view-overview').innerHTML,/2 converged; 1 did not converge; 1 have unknown convergence/);
+  app.set('filter-sex','random');
+  assert.deepEqual(counts(),[0,1,0]);
+  app.set('filter-link','log');
+  assert.deepEqual(counts(),[0,1,0]);
+  app.set('filter-sex','fixed');
+  assert.deepEqual(counts(),[1,0,1]);
+  app.click('export-overview');
+  const exported=flatCsv(app.downloads[0].csv).filter(row=>row.kind==='lmm');
+  assert.equal(exported.reduce((sum,row)=>sum+Number(row.n_converged_without_wald),0),1);
+  assert.equal(exported.reduce((sum,row)=>sum+Number(row.n_not_converged),0),0);
+  assert.equal(exported.reduce((sum,row)=>sum+Number(row.n_convergence_unknown),0),1);
+  app.set('significant-only',true);
+  assert.deepEqual(counts(),[0,0,0]);
+  app.click('reset-filters');
+  assert.deepEqual(counts(),[2,1,1]);
+  app.click('tab-lmm');
+  assert.match(app.get('lmm-results').innerHTML,/Wald inference/);
+  assert.match(app.get('lmm-results').innerHTML,/Converged/);
+  assert.match(app.get('lmm-results').innerHTML,/Sex variance boundary/);
 });
 
 for(const [name,callback] of tests){callback();console.log('PASS '+name);}

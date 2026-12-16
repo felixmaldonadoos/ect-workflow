@@ -59,7 +59,7 @@ def _read_csv(path: Path) -> pd.DataFrame:
         raise ValueError("Master CSV column names have surrounding whitespace.")
     frame = pd.read_csv(
         path, encoding="utf-8-sig", dtype={name: str for name in TEXT_COLUMNS & set(header)},
-        keep_default_na=False, na_values=[""],
+        keep_default_na=False, na_values=["", "NaN", "nan"],
     )
     if frame.empty:
         raise ValueError("Master CSV has no observations.")

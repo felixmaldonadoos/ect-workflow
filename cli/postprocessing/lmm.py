@@ -22,10 +22,19 @@ def parse_args(argv=None):
     parser.add_argument("--analysis-name", required=True,
                         help="Fresh name under RESULTS_DIR/lmm/.")
     parser.add_argument("--field-name", default="magnE_mean")
+    parser.add_argument("--atlas", help="Atlas label for standalone report discovery.")
+    parser.add_argument("--link-function", choices=("identity", "log"), default="identity")
+    parser.add_argument("--model-comparison", choices=("none", "auto"), default="none",
+                        help="Optional full/null comparison: partial F for nested OLS, bidirectional J for nonnested OLS.")
     parser.add_argument("--sex-effect", choices=("fixed", "random", "both"), default="both")
     parser.add_argument("--features", nargs="+", help="Optional ROI identifiers, for example lh.Vis rh.Vis.")
+    parser.add_argument("--missing", choices=("error", "per-feature"), default="error",
+                        help="Reject missing E values, or fit each ROI and its null on that ROI's observed courses.")
     parser.add_argument("--formula", help="Full fixed-effects Patsy formula; pair with --null-formula.")
-    parser.add_argument("--null-formula", help="Matching nested formula without E predictors.")
+    parser.add_argument("--null-formula", help="Matching null/reference formula on the same cohort; may be nonnested.")
+    for sex in ("fixed", "random"):
+        parser.add_argument(f"--{sex}-formula", help=f"Exact full formula for {sex} sex; overrides --formula.")
+        parser.add_argument(f"--{sex}-null-formula", help=f"Matching null formula for {sex} sex.")
     parser.add_argument("--baseline", dest="include_baseline", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--ef-interaction", dest="include_ef_interaction", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--age-sex-interaction", action="store_true")
@@ -38,8 +47,10 @@ def parse_args(argv=None):
     mode.add_argument("--prepare-only", action="store_true", help="Export designs without fitting.")
     mode.add_argument("--dry-run", action="store_true", help="Validate and print the plan without writes or fitting.")
     args = parser.parse_args(argv)
-    if (args.formula is None) != (args.null_formula is None):
-        parser.error("--formula and --null-formula must be supplied together.")
+    for prefix in ("", "fixed_", "random_"):
+        if (getattr(args, prefix + "formula") is None) != (getattr(args, prefix + "null_formula") is None):
+            option = prefix.replace("_", "-")
+            parser.error(f"--{option}formula and --{option}null-formula must be supplied together.")
     return args
 
 

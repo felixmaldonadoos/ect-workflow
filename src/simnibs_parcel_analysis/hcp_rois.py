@@ -8,7 +8,7 @@ import pandas as pd
 
 
 ROI_LEVELS = ("parcel", "cortex")
-_ROI_IDENTIFIER = re.compile(r"^(lh|rh)\.([^.]+)$")
+_ROI_IDENTIFIER = re.compile(r"^(lh|rh|lr)\.([^.]+)$")
 _CORTEX_CODE = re.compile(r"^cortex_[1-9][0-9]*$")
 
 
@@ -43,7 +43,7 @@ def resolve_roi_level(table: pd.DataFrame, *, default: str = "parcel") -> str:
 
 
 def validate_roi_identifiers(rois, roi_level: str) -> None:
-    """Validate original ``lh.CODE``/``rh.CODE`` identifiers for one ROI level.
+    """Validate hemisphere identifiers, including bilateral ``lr.CODE`` parcels.
 
     Cortex codes use the reserved ``cortex_<positive integer>`` namespace;
     parcel tables must not contain any identifier in that namespace. Repeated
@@ -56,11 +56,11 @@ def validate_roi_identifiers(rois, roi_level: str) -> None:
     for roi in rois:
         match = _ROI_IDENTIFIER.fullmatch(roi) if isinstance(roi, str) else None
         if match is None:
-            raise ValueError(f"Invalid {roi_level} ROI identifier {roi!r}; expected lh.CODE or rh.CODE.")
+            raise ValueError(f"Invalid {roi_level} ROI identifier {roi!r}; expected lh.CODE, rh.CODE, or lr.CODE.")
         code = match.group(2)
         if not code or code != code.strip():
             raise ValueError(f"Invalid {roi_level} ROI identifier {roi!r}.")
-        if roi_level == "cortex" and _CORTEX_CODE.fullmatch(code) is None:
+        if roi_level == "cortex" and (match.group(1) == "lr" or _CORTEX_CODE.fullmatch(code) is None):
             raise ValueError(f"Cortex ROI {roi!r} must use cortex_<positive integer>.")
         if roi_level == "parcel" and code.startswith("cortex_"):
             raise ValueError(f"Parcel ROI {roi!r} uses the reserved cortex_ namespace.")

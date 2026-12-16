@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 import math
+import json
 from pathlib import Path
 import textwrap
 
@@ -119,6 +120,7 @@ class _Writer:
 
 
 FACET = ("atlas", "roi_level", "field_name", "outcome", "normalization_method", "normalization_column", "asf", "dataset_root")
+REGRESSION_FACET = (*FACET, "distribution_family", "link_function", "coefficient_scale", "formula_name", "full_formula", "null_formula")
 CONFIG = ("analysis", "roi_statistic", "model_type_dir", "step", "threshold")
 
 
@@ -126,9 +128,9 @@ def _key(row, keys):
     return tuple(str(row.get(key, "")) for key in keys)
 
 
-def _context(key):
+def _context(key, fields=FACET):
     return " | ".join(
-        f"{name}: {value or '--'}" for name, value in zip(FACET, key))
+        f"{name}: {value or '--'}" for name, value in zip(fields, key))
 
 
 def _configuration_label(row):
@@ -138,17 +140,27 @@ def _configuration_label(row):
     return "\n".join([_cell(model, 9), f"s{step}/{row.get('threshold', '')}"])
 
 
+def _roi_label(row):
+    """Keep atlas names and bilateral/network identities visible without a lookup."""
+    identifier = str(row.get("roi", ""))
+    name = str(row.get("roi_name") or identifier)
+    details = " / ".join(str(row[key]) for key in ("hemi", "network") if row.get(key))
+    label = identifier if name == identifier else f"{identifier}: {name}"
+    return f"{label} [{details}]" if details else label
+
+
 def _matrices(writer, rows, kind, alpha, terms, numpy, colors, patches):
     groups = defaultdict(list)
+    facet_fields = FACET if kind == "spearman" else REGRESSION_FACET
     for row in rows:
         if kind == "spearman":
             groups[(*_key(row, FACET), str(row.get("value_type", "raw")), "rho")].append((row, "rho"))
         else:
             for term in terms:
-                groups[(*_key(row, FACET), str(row.get("sex_effect_choice", "")), term)].append((row, term))
+                groups[(*_key(row, facet_fields), str(row.get("sex_effect_choice", "")), term)].append((row, term))
     pages = 0
     for facet, entries in sorted(groups.items()):
-        configurations, cells = {}, {}
+        configurations, cells, roi_metadata = {}, {}, {}
         for row, term in entries:
             key = _key(row, CONFIG)
             configurations[key] = row
@@ -156,6 +168,7 @@ def _matrices(writer, rows, kind, alpha, terms, numpy, colors, patches):
             if pair in cells:
                 raise ValueError(f"Duplicate PDF matrix cell: {kind}: {facet}: {pair}")
             cells[pair] = row
+            roi_metadata.setdefault(str(row["roi"]), row)
         columns = sorted(configurations)
         rois = sorted({pair[0] for pair in cells})
         term = facet[-1]
@@ -167,7 +180,7 @@ def _matrices(writer, rows, kind, alpha, terms, numpy, colors, patches):
         limit = 1.0 if kind == "spearman" else max(values, default=1.0) or 1.0
         cmap = writer.plt.get_cmap("RdBu_r").copy()
         cmap.set_bad("white")
-        context = _context(facet[:len(FACET)]) + f" | {'values' if kind == 'spearman' else 'sex treatment'}: {facet[-2]} | term: {term}"
+        context = _context(facet[:len(facet_fields)], facet_fields) + f" | {'values' if kind == 'spearman' else 'sex treatment'}: {facet[-2]} | term: {term}"
         for column_start in range(0, len(columns), 36):
             selected_columns = columns[column_start:column_start + 36]
             for row_start in range(0, len(rois), 42):
@@ -193,11 +206,14 @@ def _matrices(writer, rows, kind, alpha, terms, numpy, colors, patches):
                                 significant.append((i, j))
                 title = ("Spearman ROI matrix" if kind == "spearman" else f"Regression ROI matrix: {term}")
                 figure = writer.figure(title, context)
-                axis = figure.add_axes([.18, .18, .74, .62])
+                labels = [_roi_label(roi_metadata[roi]) for roi in selected_rois]
+                named = any(label != roi for label, roi in zip(labels, selected_rois))
+                left = .39 if named else .18
+                axis = figure.add_axes([left, .18, .92 - left, .62])
                 image = axis.imshow(numpy.ma.masked_invalid(grid), cmap=cmap,
                                     norm=colors.TwoSlopeNorm(vmin=-limit, vcenter=0, vmax=limit),
                                     interpolation="nearest", aspect="auto")
-                axis.set_yticks(range(len(selected_rois)), selected_rois, fontsize=6)
+                axis.set_yticks(range(len(selected_rois)), labels, fontsize=5 if named else 6)
                 axis.set_xticks(range(len(selected_columns)), [_configuration_label(configurations[c]) for c in selected_columns], fontsize=6.0)
                 axis.tick_params(length=0)
                 # Label each contiguous method band once, rather than repeating
@@ -224,12 +240,12 @@ def _matrices(writer, rows, kind, alpha, terms, numpy, colors, patches):
                 color_axis = figure.add_axes([.94, .24, .012, .48])
                 colorbar = figure.colorbar(image, cax=color_axis)
                 colorbar.ax.tick_params(labelsize=6)
-                colorbar.set_label("Spearman rho" if kind == "spearman" else "Coefficient estimate", fontsize=7)
+                colorbar.set_label("Spearman rho" if kind == "spearman" else "Coefficient: " + ("log-mean CGI change" if entries[0][0].get("link_function") == "log" else "CGI change"), fontsize=7)
                 figure.text(.035, .115, f"ROIs {row_start + 1}-{row_start + len(selected_rois)}/{len(rois)}; "
                             f"configurations {column_start + 1}-{column_start + len(selected_columns)}/{len(columns)}. "
                             f"Black dot: ordinary p <= {alpha:g}. Gray x: invalid inference. Hatching: unavailable.", fontsize=7)
                 figure.text(.035, .08, "Top: ROI summary method. Bottom: simulation model / step/threshold. "
-                            "dbl = skin_double; sgl = skin_single. Regression scales are separate from correlation scales.", fontsize=6.5)
+                            "dbl = skin_double; sgl = skin_single. Each regression family/link has a separate coefficient scale.", fontsize=6.5)
                 writer.save(figure)
                 pages += 1
     return pages
@@ -284,21 +300,22 @@ def write_pdf(payload, path, terms=("E", "E:ef_sf")):
             "Coefficient inference and AIC eligibility are separate. Convergence alone does not establish valid coefficient inference. "
             "Provisional AIC results must retain their diagnostic qualification.",
             "For E + E:ef_sf without centering, the E coefficient is conditional on ef_sf = 0. "
+            "Identity coefficients describe CGI change; log-link coefficients describe log mean CGI change and are not response-scale effects. "
             "Regression coefficients and unadjusted Spearman correlations estimate different associations. Related configurations are "
             "sensitivity analyses, not independent replications. ROI definitions are compared within an atlas.",
             summary.get("fdr_description", "No adjustment-family information available."),
             *[f"Note: {warning}" for warning in summary.get("warnings", [])],
         ])
         overview = payload.get("overview", [])
-        writer.table("Analysis inventory", ["Kind", "Analysis", "Sex", "Results", "Valid", "Failed", "p sig", "E:int sig", "n / people", "Prov. AIC"],
-                     [[r.get("kind"), r.get("analysis"), r.get("sex_effect_choice") or "--", r.get("n_results"), r.get("n_valid"), r.get("n_failed"),
+        writer.table("Analysis inventory", ["Kind", "Analysis", "Sex", "Formula", "Family/link", "Results", "Valid", "Failed", "p sig", "E:int sig", "n / people", "Prov. AIC"],
+                     [[r.get("kind"), r.get("analysis"), r.get("sex_effect_choice") or "--", r.get("formula_name") or "--", "/".join(str(r.get(key) or "--") for key in ("distribution_family", "link_function")), r.get("n_results"), r.get("n_valid"), r.get("n_failed"),
                        r.get("n_significant"), r.get("n_interaction_significant"), f"{_format(r.get('n'))} / {_format(r.get('n_people'))}", r.get("aic_provisional_count")]
                       for r in overview], "Regression p sig refers to the E coefficient; E:int sig refers to E:ef_sf. Counts use the generation cutoff, not an HTML filter.",
-                     widths=[.7, 2.5, .7, .7, .7, .7, .7, .7, 1, .8])
-        diagnostics = Counter((r.get("atlas", ""), r.get("roi_statistic", ""), r.get("sex_effect_choice", ""), r.get("status", "unknown"), r.get("error") or "--") for r in lmm)
-        writer.table("Regression fit diagnostics", ["Atlas", "Method", "Sex", "Status", "Count", "Saved diagnostic"],
-                     [[*key[:4], count, key[4]] for key, count in sorted(diagnostics.items())],
-                     "All attempted ROI fits are included. A saved status of failed remains failed even if converged is true.", widths=[1.3, 1.1, .6, .7, .5, 4])
+                     widths=[.6, 1.8, .5, .9, 1, .6, .6, .6, .6, .6, .9, .7])
+        diagnostics = Counter((r.get("atlas", ""), r.get("roi_statistic", ""), r.get("sex_effect_choice", ""), r.get("link_function", ""), r.get("distribution_family", ""), r.get("status", "unknown"), r.get("error") or "--") for r in lmm)
+        writer.table("Regression fit diagnostics", ["Atlas", "Method", "Sex", "Link", "Family", "Status", "Count", "Saved diagnostic"],
+                     [[*key[:6], count, key[6]] for key, count in sorted(diagnostics.items())],
+                     "All attempted ROI fits are included. A saved status of failed means unavailable Wald inference and remains failed even if converged is true. Convergence and boundary diagnostics are retained separately in the HTML and CSVs.", widths=[1.2, 1, .5, .6, .7, .7, .5, 3])
         groups = defaultdict(list)
         for row in significant_spear:
             groups[_key(row, FACET)].append(row)
@@ -307,24 +324,24 @@ def write_pdf(payload, path, terms=("E", "E:ef_sf")):
         for facet, rows in sorted(groups.items()):
             rows.sort(key=lambda r: (r["p_value"], str(r.get("roi"))))
             has_q = any(_number(row.get("q_value")) is not None for row in rows)
-            columns = ["Method", "ROI", "Values", "Model", "Step", "Thr", "rho", "p", "Perm p"] + (["q"] if has_q else [])
-            values = [[r.get("roi_statistic"), r.get("roi"), r.get("value_type"), r.get("model_type_dir"), r.get("step"), r.get("threshold"),
-                       _format(r.get("rho")), _format(r.get("p_value")), _format(r.get("p_permutation"))] + ([_format(r.get("q_value"))] if has_q else []) for r in rows]
-            writer.table("Significant Spearman results", columns, values, _context(facet), widths=[1.1, 1.4, .7, 1.1, .7, .5, .7, .8, .8] + ([.8] if has_q else []))
+            columns = ["Method", "ROI", "Values", "Model", "Step", "Thr", "rho", "r_squared", "p", "Perm p"] + (["q"] if has_q else [])
+            values = [[r.get("roi_statistic"), _roi_label(r), r.get("value_type"), r.get("model_type_dir"), r.get("step"), r.get("threshold"),
+                       _format(r.get("rho")), _format(r.get("r_squared")), _format(r.get("p_value")), _format(r.get("p_permutation"))] + ([_format(r.get("q_value"))] if has_q else []) for r in rows]
+            writer.table("Significant Spearman results", columns, values, _context(facet), widths=[1.1, 1.4, .7, 1.1, .7, .5, .7, .8, .8, .8] + ([.8] if has_q else []))
         groups = defaultdict(list)
         for row, term, coefficient in significant_lmm:
-            groups[(*_key(row, FACET), str(row.get("sex_effect_choice", "")), term)].append((row, coefficient))
+            groups[(*_key(row, REGRESSION_FACET), str(row.get("sex_effect_choice", "")), term)].append((row, coefficient))
         if not groups:
             writer.text("Significant regression results", [f"No valid coefficients for {', '.join(terms)} meet ordinary p <= {alpha:g}."])
         for facet, rows in sorted(groups.items()):
             rows.sort(key=lambda item: (item[1]["p_value"], str(item[0].get("roi"))))
             has_q = any(_number(coef.get("q_value")) is not None for _, coef in rows)
             columns = ["Method", "ROI", "Model", "Step", "Thr", "Estimate", "CI low", "CI high", "p", "Prov. AIC"] + (["q"] if has_q else [])
-            values = [[r.get("roi_statistic"), r.get("roi"), r.get("model_type_dir"), r.get("step"), r.get("threshold"),
+            values = [[r.get("roi_statistic"), _roi_label(r), r.get("model_type_dir"), r.get("step"), r.get("threshold"),
                        _format(c.get("estimate")), _format(c.get("ci_low")), _format(c.get("ci_high")), _format(c.get("p_value")),
                        "yes" if r.get("aic_provisional") else "no" if r.get("aic_provisional") is False else "unknown"] + ([_format(c.get("q_value"))] if has_q else [])
                       for r, c in rows]
-            writer.table("Significant regression results", columns, values, _context(facet[:len(FACET)]) + f" | sex: {facet[-2]} | coefficient: {facet[-1]}",
+            writer.table("Significant regression results", columns, values, _context(facet[:len(REGRESSION_FACET)], REGRESSION_FACET) + f" | sex: {facet[-2]} | coefficient: {facet[-1]}",
                          widths=[1.1, 1.4, 1.1, .7, .5, .8, .8, .8, .8, .7] + ([.8] if has_q else []))
         matrix_pages = _matrices(writer, spearman, "spearman", alpha, terms, numpy, colors, patches)
         matrix_pages += _matrices(writer, lmm, "lmm", alpha, terms, numpy, colors, patches)
@@ -336,6 +353,9 @@ def write_pdf(payload, path, terms=("E", "E:ef_sf")):
                                      f"Saved master SHA256: {record.get('source_master_sha256') or 'unknown'}",
                                      f"Source master: {record.get('source_master_path') or 'unknown'}",
                                      f"Saved result directory: {record.get('result_directory') or 'unknown'}"])
+            if record.get("kind") == "lmm":
+                provenance_lines.append("Regression model descriptors: " + json.dumps(record.get("model_descriptors", []), sort_keys=True))
+                provenance_lines.append("Regression full/null formulas: " + json.dumps(record.get("model_formulas", []), sort_keys=True))
         writer.text("Provenance", provenance_lines)
         pages = writer.pages
     return {"pages": pages, **counts, "matrix_pages": matrix_pages, "terms": list(terms), "sections": sections,

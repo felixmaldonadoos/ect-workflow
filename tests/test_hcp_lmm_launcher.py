@@ -55,9 +55,15 @@ def sandbox(tmp_path):
         p.add_argument('--analysis-name', required=True)
         p.add_argument('--master-path', required=True)
         p.add_argument('--field-name')
+        p.add_argument('--atlas')
+        p.add_argument('--link-function', default='identity')
+        p.add_argument('--model-comparison', default='none')
         p.add_argument('--sex-effect')
         p.add_argument('--formula')
         p.add_argument('--null-formula')
+        for sex in ('fixed', 'random'):
+            p.add_argument('--' + sex + '-formula')
+            p.add_argument('--' + sex + '-null-formula')
         baseline = p.add_mutually_exclusive_group()
         baseline.add_argument('--baseline', dest='include_baseline', action='store_true')
         baseline.add_argument('--no-baseline', dest='include_baseline', action='store_false')
@@ -144,6 +150,42 @@ def test_dry_run_validates_and_prints_array_without_writes(sandbox):
     assert not sandbox["run"].exists()
     assert not sandbox["capture"].exists()
     assert not (sandbox["root"] / "unwanted").exists()
+
+
+def test_link_and_atlas_are_frozen_into_preparation_and_submission_receipt(sandbox):
+    result = launch(sandbox, "--prepare-and-submit", "--link-function", "log", "--atlas", "hcp_parcel")
+    assert result.returncode == 0, result.stderr
+    arguments = json.loads((sandbox["run"] / "arguments.json").read_text())
+    assert arguments["link_function"] == "log" and arguments["atlas"] == "hcp_parcel"
+    receipt = json.loads((sandbox["run"] / "submission.json").read_text())
+    assert receipt["link_function"] == "log"
+    assert receipt["model_descriptors"]["random"]["estimation_convention"] == "marginal_ml_adaptive_quadrature"
+
+
+def test_model_comparison_reaches_controller_preparation_and_receipt(sandbox):
+    result = launch(sandbox, "--model-comparison", "auto")
+    assert result.returncode == 0, result.stderr
+    receipt = json.loads((sandbox["reservation"] / "submission.json").read_text())
+    assert receipt["comparison_settings"] == {"method": "auto"}
+    calls = json.loads(sandbox["capture"].read_text())
+    command = calls[0]["argv"]
+    assert command[command.index("--model-comparison") + 1] == "auto"
+
+
+def test_model_comparison_reaches_prepared_frozen_execution(sandbox):
+    result = launch(sandbox, "--prepare-and-submit", "--model-comparison", "auto", MOCK_RUNTIME="1")
+    assert result.returncode == 0, result.stderr
+    arguments = json.loads((sandbox["run"] / "arguments.json").read_text())
+    assert arguments["model_comparison"] == "auto"
+    receipt = json.loads((sandbox["run"] / "submission.json").read_text())
+    assert receipt["comparison_settings"] == {"method": "auto"}
+
+
+def test_invalid_model_comparison_rejected_without_submission(sandbox):
+    result = launch(sandbox, "--model-comparison", "f")
+    assert result.returncode != 0
+    assert not sandbox["capture"].exists()
+    assert not sandbox["run"].exists()
 
 
 def test_array_and_dependent_finalization_have_receipt(sandbox):
@@ -260,6 +302,17 @@ def test_preset_flags_are_forwarded(sandbox):
     assert saved["age_sex_interaction"] is True
 
 
+def test_sex_specific_formula_pairs_are_forwarded_through_staged_preparation(sandbox):
+    pairs = {"fixed_formula": "cgi_change ~ E + age + C(sex)",
+             "fixed_null_formula": "cgi_change ~ age + C(sex)",
+             "random_formula": "cgi_change ~ E + age", "random_null_formula": "cgi_change ~ age"}
+    flags = [item for key, value in pairs.items() for item in ("--" + key.replace("_", "-"), value)]
+    result = launch(sandbox, "--prepare-only", *flags)
+    assert result.returncode == 0, result.stderr
+    saved = json.loads((sandbox["run"] / "arguments.json").read_text())
+    assert all(saved[key] == value for key, value in pairs.items())
+
+
 @pytest.mark.parametrize("arguments,overrides", [
     (("--dry-run",), {"FAIL_PREVIEW": "1"}),
     (("--master-path", "/missing/master.csv"), {}),
@@ -269,6 +322,10 @@ def test_preset_flags_are_forwarded(sandbox):
     (("--sex-effect", "invalid"), {}),
     (("--formula", "cgi_change ~ E"), {}),
     (("--null-formula", "cgi_change ~ age"), {}),
+    (("--fixed-formula", "cgi_change ~ E + age"), {}),
+    (("--fixed-null-formula", "cgi_change ~ age"), {}),
+    (("--random-formula", "cgi_change ~ E + age"), {}),
+    (("--random-null-formula", "cgi_change ~ age"), {}),
     (("--baseline", "--no-baseline"), {}),
     (("--ef-interaction", "--no-ef-interaction"), {}),
     (("--unexpected",), {}),

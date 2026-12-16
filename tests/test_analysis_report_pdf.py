@@ -14,7 +14,7 @@ import sys
 
 import pytest
 
-from test_analysis_report import CLI, saved_runs, report_data
+from test_analysis_report import CLI, add_formula_variants, add_log_variant, read_csv, saved_runs, report_data, write_csv
 
 
 def build(fixture, **options):
@@ -148,3 +148,92 @@ def test_pdf_paginates_all_significant_rows_and_keeps_nonsignificant_matrix_cell
     pages = len(re.findall(rb"/Type\s*/Page\b", path.read_bytes()))
     assert metadata["pages"] == pages
     assert pages > metadata["matrix_pages"]
+
+
+def test_pdf_separates_regression_links_and_labels_coefficient_scales(saved_runs, monkeypatch):
+    pytest.importorskip("matplotlib")
+    from simnibs_parcel_analysis import analysis_report_pdf
+
+    add_log_variant(saved_runs)
+    observed = []
+    original = analysis_report_pdf._Writer.figure
+
+    def figure(writer, title, context=""):
+        observed.append((title, context))
+        return original(writer, title, context)
+
+    monkeypatch.setattr(analysis_report_pdf._Writer, "figure", figure)
+    manifest = build(saved_runs, pdf=True)
+    matrices = [context for title, context in observed if title.startswith("Regression ROI matrix")]
+    assert len(matrices) == 8  # Two links × two sex treatments × two selected terms.
+    assert sum("link_function: log" in context for context in matrices) == 4
+    assert sum("link_function: identity" in context for context in matrices) == 4
+    assert all("distribution_family: gaussian" in context for context in matrices)
+    assert all("coefficient_scale: log_mean_cgi_change" in context for context in matrices if "link_function: log" in context)
+    assert manifest["pdf"]["lmm_significant_rows"] == 8
+    assert manifest["pdf"]["lmm_matrix_rows"] == 12
+
+
+def test_pdf_retains_all_failed_fits_with_a_blank_coefficient_export(saved_runs):
+    pytest.importorskip("matplotlib")
+    path = saved_runs.lmm_dir / "fit_status.csv"
+    rows = read_csv(path)
+    for row in rows:
+        row.update(status="failed", error="Wald inference unavailable")
+    write_csv(path, rows)
+    (saved_runs.lmm_dir / "coefficients.csv").write_text("\n", encoding="utf-8")
+    manifest = build(saved_runs, pdf=True, pdf_terms=("E",))
+    assert manifest["pdf"]["lmm_significant_rows"] == 0
+    assert manifest["pdf"]["lmm_matrix_rows"] == 3
+    assert manifest["inference_diagnostics"] == {
+        "n_converged_without_wald": 3, "n_not_converged": 0, "n_convergence_unknown": 0,
+    }
+    assert (saved_runs.output / "report.pdf").read_bytes().startswith(b"%PDF-")
+    assert all(row["status"] == "failed" and not row["terms"] for row in report_data(saved_runs.output)["lmm"])
+
+
+def test_pdf_spearman_table_includes_r_squared_and_retains_signed_rho(saved_runs, monkeypatch):
+    pytest.importorskip("matplotlib")
+    from simnibs_parcel_analysis import analysis_report_pdf
+    from simnibs_parcel_analysis.analysis_report import build_report
+
+    source = saved_runs.spear_dir / "spearman.csv"
+    rows = read_csv(source)
+    rows[1]["p_value"] = ".01"  # Include the negative association in the PDF table.
+    write_csv(source, rows)
+    observed = []
+    original = analysis_report_pdf._Writer.table
+
+    def table(writer, title, columns, values, context="", widths=None):
+        if title == "Significant Spearman results":
+            observed.extend(dict(zip(columns, row)) for row in values)
+        return original(writer, title, columns, values, context, widths)
+
+    monkeypatch.setattr(analysis_report_pdf._Writer, "table", table)
+    build_report(saved_runs.spearman, None, saved_runs.output, pdf=True)
+    assert len(observed) == 4
+    assert any(float(row["rho"]) < 0 for row in observed)
+    for row in observed:
+        assert float(row["r_squared"]) == pytest.approx(float(row["rho"]) ** 2)
+
+
+def test_pdf_formula_variants_use_separate_labeled_regression_facets(saved_runs, monkeypatch):
+    pytest.importorskip("matplotlib")
+    from simnibs_parcel_analysis import analysis_report_pdf
+
+    add_formula_variants(saved_runs)
+    contexts = []
+    original = analysis_report_pdf._Writer.figure
+
+    def figure(writer, title, context=""):
+        if title.startswith("Regression ROI matrix"):
+            contexts.append(context)
+        return original(writer, title, context)
+
+    monkeypatch.setattr(analysis_report_pdf._Writer, "figure", figure)
+    manifest = build(saved_runs, pdf=True, pdf_terms=("E",))
+    assert len(contexts) == 4  # Two full/null pairs × two sex treatments.
+    assert sum("formula_name: baseline" in context for context in contexts) == 2
+    assert sum("formula_name: adjusted" in context for context in contexts) == 2
+    assert all("full_formula:" in context and "null_formula:" in context for context in contexts)
+    assert manifest["pdf"]["lmm_matrix_rows"] == 6

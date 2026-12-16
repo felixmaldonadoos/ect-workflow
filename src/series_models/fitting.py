@@ -16,6 +16,7 @@ import pandas as pd
 from .model_spec import (
     FIXED_TERMS, FORMULA, MODEL_ID, NULL_FIXED_TERMS, NULL_FORMULA,
     NULL_MODEL_ID, RANDOM_EFFECTS, formula_design, get_model_spec,
+    model_descriptor, RandomSexDesignConflict,
 )
 
 
@@ -40,6 +41,7 @@ class FitSettings:
     age_sex_interaction: bool = False
     formula: str | None = None
     null_formula: str | None = None
+    link_function: str = "identity"
 
     def __post_init__(self):
         if not isinstance(self.reml, bool):
@@ -47,9 +49,18 @@ class FitSettings:
         if not isinstance(self.sex_effect, str) or self.sex_effect not in {"random", "fixed"}:
             raise ValueError("sex_effect must be 'random' or 'fixed'")
         get_model_spec(self.sex_effect, **_formula_settings(self))
+        if self.link_function == "log" and self.reml:
+            raise ValueError("REML is unsupported for Gaussian/log models; use ML")
         if self.sex_effect == "fixed" and self.reml:
             raise ValueError("REML is unsupported for fixed-sex OLS; use ML (omit --reml)")
-        if self.optimizer not in {"powell", "lbfgs", "bfgs", "cg", "nm"}:
+        if self.link_function == "log":
+            # Resolve the historical default to this backend's actual method,
+            # so frozen settings never claim a Powell fit for Gaussian/log.
+            if self.optimizer == "powell":
+                object.__setattr__(self, "optimizer", "lbfgsb")
+            elif self.optimizer != "lbfgsb":
+                raise ValueError("Gaussian/log models require the lbfgsb optimizer")
+        elif self.optimizer not in {"powell", "lbfgs", "bfgs", "cg", "nm"}:
             raise ValueError("Unsupported MixedLM optimizer")
         if isinstance(self.maxiter, bool) or not isinstance(self.maxiter, int) or self.maxiter < 1:
             raise ValueError("maxiter must be a positive integer")
@@ -59,7 +70,7 @@ class FitSettings:
 
 def _formula_settings(settings: FitSettings) -> dict:
     return {name: getattr(settings, name) for name in (
-        "model_variant", "include_baseline", "include_ef_interaction", "age_sex_interaction", "formula", "null_formula",
+        "model_variant", "include_baseline", "include_ef_interaction", "age_sex_interaction", "formula", "null_formula", "link_function",
     )}
 
 
@@ -95,15 +106,41 @@ def sample_counts(frame: pd.DataFrame) -> dict:
     return diagnostic
 
 
+def _validate_sex_random_span(design, sex, formula, *, preset_age_sex_interaction=False):
+    """Reject complete random-intercept containment, allowing a common mean."""
+    values = np.asarray(design, dtype=float)
+    maximum = np.max(np.abs(values), axis=0)
+    unit = values / np.where(maximum > 0, maximum, 1.0)
+    rms = np.sqrt(np.mean(unit ** 2, axis=0))
+    scaled = unit / np.where(rms > 0, rms, 1.0)
+    orthogonal, _ = np.linalg.qr(scaled, mode="reduced")
+    labels = pd.Series(sex).astype(str)
+    random_design = np.column_stack([(labels == level).to_numpy(dtype=float)
+                                     for level in sorted(labels.unique())])
+    random_rms = np.sqrt(np.mean(random_design ** 2, axis=0))
+    random_scaled = random_design / random_rms
+    residual = random_scaled - orthogonal @ (orthogonal.T @ random_scaled)
+    relative = np.linalg.norm(residual, axis=0) / np.linalg.norm(random_scaled, axis=0)
+    if float(np.max(relative)) <= 1e-10:
+        guidance = (" The random age_sex_interaction preset includes fixed sex intercepts; "
+                    "supply an explicit random full/null pair for sex-specific slopes."
+                    if preset_age_sex_interaction else "")
+        raise RandomSexDesignConflict(
+            "Sex random-intercept design is fully spanned by the fixed-effect design "
+            f"{formula!r}; omit fixed sex-level intercepts from the random full/null pair "
+            "or choose sex_effect='fixed'." + guidance
+        )
+
+
 def _validate_design(
     frame: pd.DataFrame, *, feature: bool, sex_effect: str = "random", model_variant: str = "legacy",
     include_baseline: bool = True, include_ef_interaction: bool = True, age_sex_interaction: bool = False,
-    formula: str | None = None, null_formula: str | None = None,
+    formula: str | None = None, null_formula: str | None = None, link_function: str = "identity",
 ) -> dict:
     """Validate a complete continuous-age design with the requested sex effect."""
     options = dict(model_variant=model_variant, include_baseline=include_baseline,
                    include_ef_interaction=include_ef_interaction, age_sex_interaction=age_sex_interaction,
-                   formula=formula, null_formula=null_formula)
+                   formula=formula, null_formula=null_formula, link_function=link_function)
     spec = get_model_spec(sex_effect, null=not feature, **options)
     if spec["custom_formula"]:
         _numeric(frame, "cgi_change")
@@ -126,6 +163,8 @@ def _validate_design(
         rank = int(np.linalg.matrix_rank(design / np.where(scales > 0, scales, 1))) if len(fixed_terms) else 0
         if rank != len(fixed_terms):
             raise ValueError(f"Rank-deficient fixed-effect design {spec['fixed_formula']}: rank={rank}")
+        if sex_effect == "random":
+            _validate_sex_random_span(design, frame.sex, spec["fixed_formula"])
         return {
             **sample_counts(frame), "design_rank": rank, "fixed_terms": json.dumps(fixed_terms),
             "n_outer_groups": spec["n_outer_groups"], "n_group_random_intercepts": 0,
@@ -186,6 +225,9 @@ def _validate_design(
     rank = int(np.linalg.matrix_rank(design / np.where(scales > 0, scales, 1)))
     if rank != len(fixed_terms):
         raise ValueError(f"Rank-deficient fixed-effect design {design_label}: rank={rank}")
+    if sex_effect == "random":
+        _validate_sex_random_span(design, sex, spec["fixed_formula"],
+                                  preset_age_sex_interaction=age_sex_interaction)
     diagnostic = sample_counts(frame)
     # These are descriptive counts of a continuous covariate, not random groups.
     ages = pd.Series(values["age"])
@@ -211,7 +253,7 @@ def _validate_design(
 def validate_feature_design(
     frame: pd.DataFrame, *, sex_effect: str = "random", model_variant: str = "legacy",
     include_baseline: bool = True, include_ef_interaction: bool = True, age_sex_interaction: bool = False,
-    formula: str | None = None, null_formula: str | None = None,
+    formula: str | None = None, null_formula: str | None = None, link_function: str = "identity",
 ) -> dict:
     """Validate one feature/configuration without omitting or imputing rows.
 
@@ -219,18 +261,20 @@ def validate_feature_design(
     """
     return _validate_design(frame, feature=True, sex_effect=sex_effect, model_variant=model_variant,
                             include_baseline=include_baseline, include_ef_interaction=include_ef_interaction,
-                            age_sex_interaction=age_sex_interaction, formula=formula, null_formula=null_formula)
+                            age_sex_interaction=age_sex_interaction, formula=formula, null_formula=null_formula,
+                            link_function=link_function)
 
 
 def validate_null_design(
     frame: pd.DataFrame, *, sex_effect: str = "random", model_variant: str = "legacy",
     include_baseline: bool = True, include_ef_interaction: bool = True, age_sex_interaction: bool = False,
-    formula: str | None = None, null_formula: str | None = None,
+    formula: str | None = None, null_formula: str | None = None, link_function: str = "identity",
 ) -> dict:
     """Validate the selected null model without constructing an E term."""
     return _validate_design(frame, feature=False, sex_effect=sex_effect, model_variant=model_variant,
                             include_baseline=include_baseline, include_ef_interaction=include_ef_interaction,
-                            age_sex_interaction=age_sex_interaction, formula=formula, null_formula=null_formula)
+                            age_sex_interaction=age_sex_interaction, formula=formula, null_formula=null_formula,
+                            link_function=link_function)
 
 
 def _positive_definite(matrix: np.ndarray, label: str) -> float:
@@ -285,6 +329,7 @@ def _fit_fixed_model(
     spec = get_model_spec("fixed", null=not feature, **_formula_settings(settings))
     status = {
         **sample_counts(frame), **asdict(settings),
+        **model_descriptor(settings.sex_effect, settings.link_function),
         "model_id": spec["model_id"], "formula": spec["fixed_formula"],
         "fixed_formula": spec["fixed_formula"],
         "sex_effect": spec["sex_effect"], "sex_effect_choice": "fixed",
@@ -382,19 +427,158 @@ def _fit_fixed_model(
     return coefficients, status
 
 
+def _fit_log_model(frame: pd.DataFrame, settings: FitSettings, *, feature: bool, initial=None):
+    """Adapt the numerical Gaussian/log solver to the saved workflow contract."""
+    spec = get_model_spec(settings.sex_effect, null=not feature, **_formula_settings(settings))
+    descriptor = model_descriptor(settings.sex_effect, settings.link_function)
+    status = {
+        **sample_counts(frame), **asdict(settings), **descriptor,
+        "model_id": spec["model_id"], "formula": spec["fixed_formula"],
+        "fixed_formula": spec["fixed_formula"], "full_formula": spec["full_formula"],
+        "null_formula": spec["null_formula"], "sex_effect": spec["sex_effect"],
+        "sex_effect_choice": settings.sex_effect, "age_effect": spec["age_effect"],
+        "fit_algorithm": "l_bfgs_b", "fit_method": "ML", "reml": False,
+        "inference_method": "asymptotic_normal_wald_observed_information",
+        "n_fixed_effects": spec["n_fixed_effects"], "n_parameters": spec["n_parameters"],
+        "status": "failed", "converged": False, "likelihood_valid": False,
+        "inference_valid": False, "warnings": "", "error": "", "error_type": "",
+        "log_likelihood": None, "aic": None, "bic": None,
+        "sex_variance": None, "residual_variance": None,
+        "sex_variance_boundary": None, "any_variance_boundary": None,
+        "random_effects_covariance_singular": None,
+        "fixed_covariance_min_scaled_eigenvalue": None,
+        "information_min_scaled_eigenvalue": None,
+    }
+    coefficients = pd.DataFrame(columns=COEFFICIENT_COLUMNS)
+    messages = []
+    try:
+        from .gaussian_log import fit_gaussian_log
+        from scipy.stats import norm
+
+        validator = validate_feature_design if feature else validate_null_design
+        status.update(validator(frame, sex_effect=settings.sex_effect, **_formula_settings(settings)))
+        levels = json.loads(status["sex_levels"])
+        data = frame.copy()
+        if "sex" in data:
+            data["sex"] = pd.Categorical(data["sex"].astype(str), categories=levels, ordered=True)
+        spec = get_model_spec(settings.sex_effect, null=not feature, sex_levels=levels,
+                              data=data, **_formula_settings(settings))
+        design = formula_design(spec["fixed_formula"], data)
+        terms = design.columns.tolist()
+        if terms != spec["fixed_terms"]:
+            raise RuntimeError("Constructed log-link design differs from the requested fixed terms")
+        status.update(fixed_terms=json.dumps(terms), n_fixed_effects=len(terms),
+                      n_parameters=spec["n_parameters"])
+        if initial is not None:
+            initial = dict(initial)
+            if initial.get("sex_variance") is None:
+                initial["sex_variance"] = 0.0
+            if "fixed_terms" in initial:
+                names = initial.pop("fixed_terms")
+                if isinstance(names, str):
+                    names = json.loads(names)
+                beta = initial.get("beta")
+                if isinstance(beta, str):
+                    beta = json.loads(beta)
+                if beta is not None:
+                    if len(names) != len(beta) or len(set(names)) != len(names):
+                        raise ValueError("Initial coefficients require unique matching fixed terms")
+                    mapping = dict(zip(names, beta))
+                    initial["beta"] = np.asarray([mapping.get(term, 0.0) for term in terms], dtype=float)
+        result = fit_gaussian_log(
+            design.to_numpy(float), _numeric(data, "cgi_change"),
+            groups=data.sex.astype(str).to_numpy() if settings.sex_effect == "random" else None,
+            maxiter=settings.maxiter, boundary_tolerance=settings.boundary_tolerance, initial=initial,
+        )
+        status.update(result.get("diagnostics", {}))
+        status["information_min_scaled_eigenvalue"] = result.get("diagnostics", {}).get(
+            "observed_information_min_scaled_eigenvalue")
+        for key in ("converged", "likelihood_valid", "inference_valid", "log_likelihood",
+                    "residual_variance", "sex_variance"):
+            status[key] = result.get(key)
+        status["numerical_settings"] = json.dumps(result.get("settings", {}), sort_keys=True)
+        messages.extend(result.get("warnings", []))
+        errors = result.get("errors", [])
+        if errors:
+            status.update(error=" | ".join(str(error) for error in errors), error_type="NumericalFitError")
+        beta = result.get("beta")
+        if beta is not None and np.isfinite(beta).all():
+            status["point_coefficients"] = json.dumps(np.asarray(beta, dtype=float).tolist())
+        variance = result.get("sex_variance")
+        boundary = (bool(variance <= settings.boundary_tolerance)
+                    if settings.sex_effect == "random" and variance is not None else None)
+        status.update(sex_variance_boundary=boundary, any_variance_boundary=boundary,
+                      random_effects_covariance_singular=boundary)
+        likelihood = status.get("log_likelihood")
+        if status["likelihood_valid"] and likelihood is not None and np.isfinite(likelihood):
+            parameters = spec["n_parameters"]
+            status.update(aic=-2 * likelihood + 2 * parameters,
+                          bic=-2 * likelihood + np.log(len(data)) * parameters)
+        fitted = result.get("fitted_mean")
+        status["prediction_mean_basis"] = ("posterior_average_sex_effect"
+                                             if settings.sex_effect == "random" else "conditional_mean")
+        status["prediction_bounds_available"] = False
+        if fitted is not None:
+            fitted = np.asarray(fitted, dtype=float)
+            if fitted.shape != (len(data),) or not np.isfinite(fitted).all() or (fitted <= 0).any():
+                status.update(likelihood_valid=False, aic=None, bic=None)
+                raise RuntimeError("Nonfinite or nonpositive inverse-link predictions")
+            residual = _numeric(data, "cgi_change") - fitted
+            status.update(fitted_mean_min=float(fitted.min()), fitted_mean_max=float(fitted.max()),
+                          residual_mean=float(residual.mean()), residual_rmse=float(np.sqrt(np.mean(residual ** 2))),
+                          residual_min=float(residual.min()), residual_max=float(residual.max()))
+            if "cgi_start" in data:
+                baseline = _numeric(data, "cgi_start")
+                below = fitted < baseline - 7
+                above = fitted > baseline - 1
+                count = int(np.count_nonzero(below | above))
+                status.update(prediction_bounds_available=True,
+                              prediction_below_bound_count=int(below.sum()),
+                              prediction_above_bound_count=int(above.sum()),
+                              prediction_outside_bounds_count=count)
+                if count:
+                    messages.append(f"PredictionBoundsWarning: {count} fitted means outside baseline-specific CGI bounds")
+        if status["inference_valid"]:
+            covariance = np.asarray(result["covariance"], dtype=float)
+            status["fixed_covariance_min_scaled_eigenvalue"] = _positive_definite(covariance, "fixed-effect covariance")
+            errors = np.sqrt(np.diag(covariance))
+            z = np.asarray(beta) / errors
+            limit = norm.ppf(.975)
+            coefficients = pd.DataFrame({
+                "term": terms, "estimate": beta, "std_error": errors, "wald_z": z,
+                "p_value": 2 * norm.sf(np.abs(z)), "ci_low": beta - limit * errors,
+                "ci_high": beta + limit * errors, "inference_method": status["inference_method"],
+            })
+            if not np.isfinite(coefficients.select_dtypes(include="number").to_numpy()).all():
+                raise RuntimeError("Nonfinite fixed coefficients or Wald inference")
+            status["status"] = "ok"
+        elif not status["error"]:
+            status.update(error="Coefficient inference unavailable; see numerical diagnostics", error_type="InferenceUnavailable")
+    except Exception as error:
+        coefficients = pd.DataFrame(columns=COEFFICIENT_COLUMNS)
+        status.update(inference_valid=False, error=str(error), error_type=type(error).__name__)
+    if settings.sex_effect == "random" and 0 < (status.get("n_sex_levels") or 0) < 5:
+        messages.append(f"FewLevelsWarning: sex random intercept has only {status['n_sex_levels']} levels")
+    status["warnings"] = " | ".join(str(message) for message in messages)
+    return coefficients, status
+
+
 def _fit_model(
-    frame: pd.DataFrame, settings: FitSettings | None, *, feature: bool,
+    frame: pd.DataFrame, settings: FitSettings | None, *, feature: bool, initial=None,
 ) -> tuple[pd.DataFrame, dict]:
     """Fit feature and null models with identical diagnostics and safeguards."""
     settings = FitSettings() if settings is None else settings
+    if settings.link_function == "log":
+        return _fit_log_model(frame, settings, feature=feature, initial=initial)
     if settings.sex_effect == "fixed":
         return _fit_fixed_model(frame, settings, feature=feature)
-    spec = get_model_spec(settings.sex_effect, null=not feature, **_formula_settings(settings))
+    spec = get_model_spec(settings.sex_effect, null=not feature, reml=settings.reml, **_formula_settings(settings))
     formula = spec["fixed_formula"]
     fixed_terms = spec["fixed_terms"]
     model_id = spec["model_id"]
     status = {
         **sample_counts(frame), **asdict(settings), "formula": formula,
+        **model_descriptor(settings.sex_effect, settings.link_function, reml=settings.reml),
         "fixed_formula": formula, "model_id": model_id,
         "sex_effect_choice": "random", "fit_backend": "mixedlm", "fit_algorithm": "mixedlm_optimizer",
         "n_fixed_effects": spec["n_fixed_effects"],
@@ -490,7 +674,7 @@ def _fit_model(
     return coefficients, status
 
 
-def fit_feature(frame: pd.DataFrame, settings: FitSettings | None = None) -> tuple[pd.DataFrame, dict]:
+def fit_feature(frame: pd.DataFrame, settings: FitSettings | None = None, *, initial=None) -> tuple[pd.DataFrame, dict]:
     """Return valid Wald coefficients or an empty table and explicit failure.
 
     Numerical failures are local to this feature; callers can continue all other
@@ -498,7 +682,12 @@ def fit_feature(frame: pd.DataFrame, settings: FitSettings | None = None) -> tup
     optimizer warnings are retained, while covariance/Hessian validity is
     checked directly before coefficients are published.
     """
-    return _fit_model(frame, settings, feature=True)
+    coefficients, status = _fit_model(frame, settings, feature=True, initial=initial)
+    if not coefficients.empty:
+        coefficients = coefficients.assign(**{
+            key: status[key] for key in model_descriptor(status["sex_effect_choice"], status["link_function"])
+        })
+    return coefficients, status
 
 
 def fit_null(frame: pd.DataFrame, settings: FitSettings | None = None) -> tuple[pd.DataFrame, dict]:
@@ -507,4 +696,9 @@ def fit_null(frame: pd.DataFrame, settings: FitSettings | None = None) -> tuple[
     No E or interaction term is constructed. Likelihood, variances, and AIC/BIC
     remain available in diagnostics even if later Wald checks reject inference.
     """
-    return _fit_model(frame, settings, feature=False)
+    coefficients, status = _fit_model(frame, settings, feature=False)
+    if not coefficients.empty:
+        coefficients = coefficients.assign(**{
+            key: status[key] for key in model_descriptor(status["sex_effect_choice"], status["link_function"])
+        })
+    return coefficients, status

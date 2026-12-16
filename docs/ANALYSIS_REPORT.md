@@ -1,5 +1,42 @@
 # Review saved Spearman and LMM analyses
 
+Spearman tables include `r_squared`, defined as the saved Spearman `rho`
+multiplied by itself. It appears in the main HTML table, ROI details, and CSV
+exports that can be opened in Excel. The generator derives it from `rho` in
+memory for older results as well; unavailable correlations stay unavailable.
+Matrix colors continue to show signed `rho`. Squared Spearman correlation is
+a rank-based summary and is not the regression model's coefficient of determination.
+
+Multi-formula regression batches include `formula_name` in their result
+registry. The report shows that label in regression tables, inventory, matrix
+headings, forest labels, and exports, and retains the actual saved full/null
+formulas. Stability summaries and PDF facets separate distinct formula pairs.
+The existing report command and optional FDR scope are unchanged.
+
+Gaussian identity and log-link runs use the same report command. For new
+multi-link batches, discovery reads `analyses.tsv` before the legacy
+`masters.tsv`. Existing results missing link metadata are interpreted as
+Gaussian/identity for known OLS/MixedLM backends, in memory only.
+
+The regression link selector defaults to all available links and updates the
+live inventory, tables, matrices, and filtered CSV exports. It does not filter
+Spearman. Coefficient scales remain separate in matrix/forest plots, stability
+summaries, and PDF facets: identity uses the CGI-change scale; log uses the
+log-mean CGI-change scale. Estimates and intervals are not exponentiated.
+Failed inference, provisional AIC, and prediction-bound diagnostics remain
+visible. Optional regression FDR adjustment covers included links together
+within `(outcome, field_name, term)` families; filtering does not recalculate it.
+
+The unavailable-coefficient-inference note now separates fits that converged,
+did not converge, or have unknown convergence, and lists their saved failure
+reasons. The same counts follow browser filters in the run inventory and its
+CSV export. Convergence, a verified likelihood, and coefficient inference are
+separate outcomes: a verified random-variance boundary may retain provisional
+AIC while its Wald inference stays unavailable. ROI details show saved
+convergence/boundary diagnostics and optional backend-version-2 optimizer and
+polishing diagnostics. No coefficient inference is manufactured from a failed
+fit. Both historical metadata and sex-specific formula pairs remain readable.
+
 `cli/postprocessing/report.py` builds a self-contained HTML report and
 consolidated CSVs from existing analysis outputs. It reads final aggregate
 tables and saved manifests. It does not fit models, run correlations, load
@@ -30,8 +67,8 @@ prints the selected location. Timestamps use `America/Chicago`.
 
 | Option | Meaning |
 | --- | --- |
-| `--spearman-run` | Batch root containing per-master Spearman results, or one analysis directory |
-| `--lmm-run` | Batch root containing `lmm/<analysis>/`, or one analysis directory |
+| `--spearman-run` | Batch root containing per-master Spearman results, or one analysis directory; repeat to combine runs |
+| `--lmm-run` | Batch root containing `lmm/<analysis>/`, or one analysis directory; repeat to combine runs |
 | `--output-dir` | New destination directory; optional |
 | `--alpha` | Significance cutoff, default `0.05` |
 | `--fdr-method` | `none` by default; optionally `bh` or `by` |
@@ -41,6 +78,37 @@ prints the selected location. Timestamps use `America/Chicago`.
 
 At least one input run is required. Supplying only one analysis type produces
 a report for that type.
+
+## Combine atlas batches from different runs
+
+Repeat `--lmm-run` and `--spearman-run` to include several saved batches in one
+HTML/CSV report:
+
+```bash
+python3 cli/postprocessing/report.py \
+  --lmm-run /path/to/hcp_and_yeo_lmm_batch \
+  --lmm-run /path/to/cabnp_lmm_batch \
+  --spearman-run /path/to/hcp_and_yeo_spearman_batch \
+  --spearman-run /path/to/cabnp_spearman_batch \
+  --output-dir /path/to/new_combined_report
+```
+
+The configured runner for the December 2026 HCP/Yeo and CAB-NP batches is:
+
+```bash
+bash /projects/p32903/Alex2/ect-workflow/runners/analysis/full/report_all_atlases.sh
+```
+
+It chooses a fresh `results/analysis/reports/all_atlases_<timestamp>/` directory
+and prints the `index.html` location. Set `OUTPUT_DIR` to choose another fresh
+destination; additional options such as `--pdf` pass through to the reporter.
+
+Each analysis retains its atlas, statistic, model, sample counts, and source
+provenance. The manifest records all supplied batch roots. Missing finalized
+tables and differing source-master hashes remain visible as report warnings.
+Repeated canonical roots and colliding analysis names within the same analysis
+type are rejected. Optional FDR adjustment uses the complete combined report's
+existing families, so including another batch can change adjusted p-values.
 
 ## Generate HTML and PDF together
 
@@ -135,8 +203,17 @@ in the AIC export but are excluded from ROI-result counts. Negative
 `delta_aic_vs_null` values favor the full model over its saved null model;
 this quantity is candidate AIC minus null AIC.
 
-For the existing presets, the fixed-sex variant uses OLS with sex as a fixed
-covariate. The random-sex variant uses a sex random intercept. These labels
+Optional upstream full/null F/J comparisons are saved separately from these
+coefficient and AIC results. The complete `lmm_fits.csv` export retains additive
+`comparison_*` fields from `fit_status.csv`; the current HTML tables do not yet
+display these statistics. The additional `model_comparisons.csv` sidecar does
+not add duplicate report rows. Comparison p-values are not coefficient p-values
+and do not enter the report's coefficient FDR families. Older runs without
+comparison fields remain readable.
+
+For identity-link presets, the fixed-sex variant uses OLS with sex as a fixed
+covariate. Log-link presets fit a positive conditional mean by Gaussian ML.
+The random-sex variants use a sex random intercept. These labels
 do not imply a patient random effect; inspect the saved formula and
 `patient_random_effect` metadata for each run.
 

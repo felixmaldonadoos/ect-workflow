@@ -1,0 +1,108 @@
+{
+  "atlas": "HCP-MMP1.0",
+  "purpose": "visualization_only",
+  "space": "MNI152NLin2009cAsym",
+  "space_provenance": "The upstream README identifies the associated structural template as ICBM 2009c nonlinear asymmetric; preserve this atlas's native geometry.",
+  "source": {
+    "repository": "https://github.com/mbedini/The-HCP-MMP1.0-atlas-in-FSL",
+    "commit": "8706d2d38cbe31ed6165630b70e3ff0467d4bec3",
+    "urls": {
+      "MNI_Glasser_HCP_v1.0.nii.gz": "https://github.com/mbedini/The-HCP-MMP1.0-atlas-in-FSL/blob/8706d2d38cbe31ed6165630b70e3ff0467d4bec3/MNI_Glasser_HCP_v1.0.nii.gz",
+      "HCP-Multi-Modal-Parcellation-1.0.xml": "https://github.com/mbedini/The-HCP-MMP1.0-atlas-in-FSL/blob/8706d2d38cbe31ed6165630b70e3ff0467d4bec3/HCP-Multi-Modal-Parcellation-1.0.xml",
+      "LICENSE.md": "https://github.com/mbedini/The-HCP-MMP1.0-atlas-in-FSL/blob/8706d2d38cbe31ed6165630b70e3ff0467d4bec3/LICENSE.md"
+    },
+    "citations": [
+      {
+        "title": "Accurate localization and coactivation profiles of the frontal eye field and inferior frontal junction: an ALE and MACM fMRI meta-analysis",
+        "authors": "Bedini M, Olivetti E, Avesani P, Baldauf D",
+        "year": 2023,
+        "doi": "10.1007/s00429-023-02641-y"
+      },
+      {
+        "title": "A multi-modal parcellation of human cerebral cortex",
+        "authors": "Glasser MF et al.",
+        "year": 2016,
+        "doi": "10.1038/nature18933"
+      }
+    ]
+  },
+  "license": "GPL-3.0",
+  "files": {
+    "atlas": {
+      "path": "MNI_Glasser_HCP_v1.0.nii.gz",
+      "sha256": "1fa0b064447ac2921d46528f4275c76d66652068e889ae070d81863232e6144c",
+      "size_bytes": 343154
+    },
+    "labels": {
+      "path": "HCP-Multi-Modal-Parcellation-1.0.xml",
+      "sha256": "7337cc6d99350fce87be17d1e2d6a6cbb83bf513a8aa00b984f3e13a630ede59",
+      "size_bytes": 28544
+    },
+    "license": {
+      "path": "LICENSE.md",
+      "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+      "size_bytes": 35149
+    }
+  },
+  "geometry": {
+    "shape": [
+      256,
+      256,
+      256
+    ],
+    "voxel_sizes_mm": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "orientation": "LAS",
+    "affine": [
+      [
+        -1.0,
+        0.0,
+        0.0,
+        128.0
+      ],
+      [
+        0.0,
+        1.0,
+        0.0,
+        -146.0
+      ],
+      [
+        0.0,
+        0.0,
+        1.0,
+        -108.0
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "qform_code": 4,
+    "sform_code": 4,
+    "dtype": "int16"
+  },
+  "label_mapping": {
+    "n_parcels": 360,
+    "background": 0,
+    "hemisphere_ranges": {
+      "L": [
+        1,
+        180
+      ],
+      "R": [
+        1001,
+        1180
+      ]
+    },
+    "xml_indices_are_voxel_values": true,
+    "xml_name_format": "L_<region> or R_<region>",
+    "aliases": {
+      "7PL": "7Pl"
+    }
+  }
+}

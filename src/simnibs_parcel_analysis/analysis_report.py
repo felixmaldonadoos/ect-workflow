@@ -7,6 +7,7 @@ modules are imported. The generated HTML works offline using its embedded data.
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Sequence
 import csv
 from datetime import datetime
 from hashlib import sha256
@@ -14,6 +15,7 @@ import html
 import importlib.util
 import json
 import math
+from os import PathLike
 from pathlib import Path
 import re
 from statistics import median
@@ -22,13 +24,31 @@ from zoneinfo import ZoneInfo
 
 CONFIG = ("asf", "dataset_root", "normalization_method", "normalization_column", "model_type_dir", "step", "threshold", "field_name")
 FIT_KEY = ("configuration_id", "sex_effect_choice", "feature_id", "model_id")
-VIEW_FIELDS = ("analysis", "atlas", "roi_level", "roi_statistic", "roi", "roi_name", "hemi",
-               *CONFIG, "outcome", "n", "n_people", "source_table", "source_row")
+MODEL_FIELDS = ("link_function", "distribution_family", "fit_backend", "backend_version", "estimation_convention",
+                "coefficient_scale", "inference_method")
+MODEL_DIMENSIONS = ("link_function", "distribution_family", "fit_backend")
+FORMULA_FIELDS = ("formula_name", "full_formula", "null_formula")
+PREDICTION_NUMBERS = ("fitted_mean_min", "fitted_mean_max", "residual_mean", "residual_rmse", "residual_min", "residual_max",
+                      "prediction_below_bound_count", "prediction_above_bound_count", "prediction_outside_bounds_count")
+PREDICTION_FLAGS = ("prediction_bounds_available", "likelihood_valid", "inference_valid")
+DIAGNOSTIC_NUMBERS = ("sex_variance", "residual_variance", "projected_score", "optimization_attempts",
+                      "optimizer_iterations", "invalid_optimizer_trials", "optimizer_polish_attempts",
+                      "optimizer_polish_iterations", "optimizer_polish_total_iterations", "boundary_variance_score",
+                      "observed_information_min_scaled_eigenvalue",
+                      "information_min_scaled_eigenvalue", "fixed_covariance_min_scaled_eigenvalue")
+DIAGNOSTIC_FLAGS = ("sex_variance_boundary", "any_variance_boundary", "random_effects_covariance_singular",
+                    "optimizer_success", "validated_convergence", "boundary_candidate_selected", "boundary_kkt_valid")
+DIAGNOSTIC_TEXT = ("error_type", "optimizer_method", "optimizer_message", "optimizer_polish_message", "selected_candidate_kind")
+FEATURE_FIELDS = ("network", "network_id", "sampling_domain", "atlas_label", "KEYVALUE", "HEMISPHERE")
+MISSING_COUNTS = ("n_input", "n_missing", "n_dropped")
+COHORT_FIELDS = ("cohort_id", "cohort_sha256", "sample_cohort_id")
+VIEW_FIELDS = ("analysis", "atlas", "roi_level", "roi_statistic", "roi", "roi_name", "hemi", *FEATURE_FIELDS,
+               *CONFIG, "outcome", "n", "n_people", *MISSING_COUNTS, *COHORT_FIELDS, "source_table", "source_row")
 FDR_DESCRIPTION = (
     "Spearman: one family per outcome and field across all included masters, configurations, "
     "and raw/scaled values; ordinary and permutation p-values adjusted separately. "
     "Regression: one family per outcome, field, and coefficient term across all included "
-    "masters, configurations, and sex models with available valid inference. "
+    "masters, configurations, formulas, links, and sex models with available valid inference. "
     "Families are fixed before browser filtering; unavailable p-values are not imputed."
 )
 
@@ -42,11 +62,28 @@ def number(value):
 
 
 def boolean(value):
-    if value is True or str(value).lower() in ("true", "1", "yes"):
+    if value is True or str(value).lower() in ("true", "yes"):
         return True
-    if value is False or str(value).lower() in ("false", "0", "no"):
+    if value is False or str(value).lower() in ("false", "no"):
+        return False
+    # Pandas can promote optional boolean columns to 0.0/1.0 in mixed tables.
+    # Missing and other numeric values remain unknown, never truthy by default.
+    text = str(value)
+    if re.fullmatch(r"\+?0*1(?:\.0+)?", text):
+        return True
+    if re.fullmatch(r"[+-]?0+(?:\.0+)?", text):
         return False
     return None
+
+
+def _inference_diagnostics(rows):
+    """Split unavailable Wald inference without changing saved fit validity."""
+    failed = [row for row in rows if row["status"] != "ok"]
+    return {
+        "n_converged_without_wald": sum(row.get("converged") is True for row in failed),
+        "n_not_converged": sum(row.get("converged") is False for row in failed),
+        "n_convergence_unknown": sum(row.get("converged") is None for row in failed),
+    }
 
 
 def _hash(path):
@@ -80,11 +117,116 @@ def _write_csv(path, rows):
                              else value for key, value in row.items()})
 
 
+def _saved_text(value):
+    """Treat explicit numeric CSV missing markers as absent optional metadata."""
+    if value is None or str(value) in ("", "NaN", "nan"):
+        return None
+    return str(value)
+
+
+def _model_metadata(raw, registry, manifest, *, fit=None, null=False):
+    """Resolve saved model descriptors without rewriting legacy source tables.
+
+    Explicit descriptors must agree at every layer. Only the two historical
+    Gaussian backends are allowed to infer an absent identity link.
+    """
+    sex = raw.get("sex_effect_choice") or (fit or {}).get("sex_effect_choice")
+    models = manifest.get("models", {}).get(sex, {})
+    spec = models.get("null" if null else "full", {})
+    settings = manifest.get("fit_settings", {}).get(sex, {})
+    sources = [raw, fit or {}, spec, settings, manifest, manifest.get("arguments", {}), registry]
+    resolved = {}
+    for field in MODEL_FIELDS:
+        values = {_saved_text(source.get(field)) for source in sources
+                  if _saved_text(source.get(field)) not in (None, "unknown")}
+        if field == "backend_version":
+            # Preserve integer version semantics after CSV numeric promotion.
+            values = {value.split(".", 1)[0] if re.fullmatch(r"\d+\.0+", value) else value for value in values}
+        if len(values) > 1:
+            raise ValueError(f"Conflicting regression {field} in {registry['analysis']}: {sorted(values)}")
+        if values:
+            resolved[field] = values.pop()
+    backend = resolved.get("fit_backend")
+    link = resolved.get("link_function")
+    if link is None:
+        if backend not in ("ols", "mixedlm"):
+            raise ValueError(f"Missing link_function for unknown regression backend in {registry['analysis']}: {backend}")
+        link = "identity"
+    if link not in ("identity", "log"):
+        raise ValueError(f"Unsupported saved regression link_function in {registry['analysis']}: {link}")
+    family = resolved.get("distribution_family", "gaussian" if backend in ("ols", "mixedlm") else None)
+    if family != "gaussian":
+        raise ValueError(f"Unsupported or missing regression distribution_family in {registry['analysis']}: {family}")
+    if backend in ("ols", "mixedlm") and link != "identity":
+        raise ValueError(f"Regression backend {backend} conflicts with link_function={link} in {registry['analysis']}")
+    if backend == "scipy_gaussian_log_ml" and link != "log":
+        raise ValueError(f"Regression backend {backend} conflicts with link_function={link} in {registry['analysis']}")
+    reml_values = set()
+    for source in sources:
+        if _saved_text(source.get("reml")) is not None:
+            flag = boolean(source["reml"])
+            if flag is None:
+                raise ValueError(f"Invalid regression reml metadata in {registry['analysis']}")
+            reml_values.add(flag)
+        method = source.get("fit_method")
+        if method in ("ML", "REML"):
+            reml_values.add(method == "REML")
+    if len(reml_values) > 1:
+        raise ValueError(f"Conflicting regression ML/REML metadata in {registry['analysis']}")
+    reml = next(iter(reml_values), None)
+    if reml and (link == "log" or backend == "ols"):
+        raise ValueError(f"REML conflicts with regression backend/link in {registry['analysis']}")
+    if link == "identity" and reml is not None:
+        convention = "gaussian_reml" if reml else "gaussian_ml"
+        if resolved.get("estimation_convention", convention) != convention:
+            raise ValueError(f"Conflicting regression estimation_convention and ML/REML metadata in {registry['analysis']}")
+        resolved["estimation_convention"] = convention
+    scale = "log_mean_cgi_change" if link == "log" else "cgi_change"
+    if resolved.get("coefficient_scale", scale) != scale:
+        raise ValueError(f"Conflicting regression coefficient_scale in {registry['analysis']}")
+    resolved.update(link_function=link, distribution_family=family, fit_backend=backend or "unknown", coefficient_scale=scale)
+    resolved.setdefault("estimation_convention", "unknown")
+    resolved.setdefault("inference_method", "asymptotic_normal_wald" if backend in ("ols", "mixedlm") else "unknown")
+    resolved.setdefault("backend_version", "legacy" if backend in ("ols", "mixedlm") else "unknown")
+    return resolved
+
+
+def _formula_metadata(raw, registry, manifest, *, fit=None, null=False):
+    """Keep display labels separate from the actual saved full/null formulas."""
+    raw = {key: value if _saved_text(value) is not None else None for key, value in raw.items()}
+    fit = {key: value if _saved_text(value) is not None else None for key, value in (fit or {}).items()}
+    sex = raw.get("sex_effect_choice") or fit.get("sex_effect_choice")
+    models = manifest.get("models", {}).get(sex, {})
+    full_spec, null_spec = models.get("full", {}), models.get("null", {})
+    arguments = manifest.get("arguments", {})
+    by_sex = manifest.get("formula_options_by_sex", {})
+    options = by_sex.get(sex, manifest.get("formula_options", {}))
+    requested_full = options.get("formula") or (arguments.get("formula") if sex not in by_sex else None)
+    requested_null = options.get("null_formula") or (arguments.get("null_formula") if sex not in by_sex else None)
+    names = {str(source["formula_name"]) for source in (raw, fit, manifest, arguments, registry)
+             if source.get("formula_name") not in (None, "")}
+    if len(names) > 1:
+        raise ValueError(f"Conflicting regression formula_name in {registry['analysis']}: {sorted(names)}")
+    # Specs/status contain canonical fitted formulas; requested CLI text can
+    # differ in aliases, whitespace or intercept spelling and is only fallback.
+    full_formula = (fit.get("full_formula") or raw.get("full_formula")
+                    or (None if null else raw.get("fixed_formula") or raw.get("formula"))
+                    or full_spec.get("full_formula") or full_spec.get("fixed_formula")
+                    or requested_full or "")
+    null_formula = (fit.get("null_formula") or raw.get("null_formula")
+                    or null_spec.get("null_formula") or null_spec.get("fixed_formula")
+                    or full_spec.get("null_formula")
+                    or (raw.get("fixed_formula") or raw.get("formula") if null else None)
+                    or requested_null or "")
+    return {"formula_name": next(iter(names), ""), "full_formula": full_formula, "null_formula": null_formula}
+
+
 class _Reader:
     def __init__(self):
         self.sources = {}
         self.warnings = []
         self.provenance = []
+        self.analysis_roots = {"spearman": {}, "lmm": {}}
 
     def _record(self, path):
         path = path.resolve()
@@ -95,12 +237,19 @@ class _Reader:
         with path.open(encoding="utf-8") as stream:
             return json.load(stream)
 
-    def csv(self, path, delimiter=","):
+    def csv(self, path, delimiter=",", *, allow_blank=False, required_columns=()):
         self._record(path)
         with path.open(newline="", encoding="utf-8-sig") as stream:
             reader = csv.DictReader(stream, delimiter=delimiter)
-            if not reader.fieldnames or len(reader.fieldnames) != len(set(reader.fieldnames)):
+            if allow_blank and not reader.fieldnames and not stream.read().strip("\r\n"):
+                # Historical all-failed fits wrote DataFrame().to_csv(), a
+                # newline with no header. The source remains hashed above.
+                return []
+            if (not reader.fieldnames or len(reader.fieldnames) != len(set(reader.fieldnames))
+                    or any(not name.strip() for name in reader.fieldnames)):
                 raise ValueError(f"Missing or duplicate CSV columns: {path}")
+            if missing := set(required_columns) - set(reader.fieldnames):
+                raise ValueError(f"Missing required CSV columns {sorted(missing)}: {path}")
             rows = list(reader)
         if any(None in row for row in rows):
             raise ValueError(f"Malformed CSV record: {path}")
@@ -110,7 +259,7 @@ class _Reader:
         marker = "spearman.csv" if kind == "spearman" else "fit_status.csv"
         if not root.is_dir():
             raise ValueError(f"{kind} run directory does not exist: {root}")
-        registry = root / "masters.tsv"
+        registry = root / "analyses.tsv" if kind == "lmm" and (root / "analyses.tsv").is_file() else root / "masters.tsv"
         if registry.is_file():
             rows = self.csv(registry, "\t")
             for row in rows:
@@ -121,15 +270,25 @@ class _Reader:
                     raise ValueError(f"Unsafe analysis directory name: {row['analysis']}")
             _unique(rows, ("analysis",), "registry analysis")
             base = root if kind == "spearman" else root / "lmm"
-            return [(base / row["analysis"], row) for row in rows]
-        base = root / "lmm" if kind == "lmm" and (root / "lmm").is_dir() else root
-        folders = [base] if (base / marker).is_file() else sorted(p.parent for p in base.glob(f"*/{marker}"))
-        return [(folder, {"analysis": folder.name}) for folder in folders]
+            analyses = [(base / row["analysis"], row) for row in rows]
+        else:
+            base = root / "lmm" if kind == "lmm" and (root / "lmm").is_dir() else root
+            folders = [base] if (base / marker).is_file() else sorted(p.parent for p in base.glob(f"*/{marker}"))
+            analyses = [(folder, {"analysis": folder.name}) for folder in folders]
+        for _, registry_row in analyses:
+            name = registry_row["analysis"]
+            if name in self.analysis_roots[kind]:
+                raise ValueError(
+                    f"Duplicate {kind} analysis name across run directories: {name}: "
+                    f"{self.analysis_roots[kind][name]} and {root}"
+                )
+            self.analysis_roots[kind][name] = root
+        return analyses
 
     def provenance_row(self, kind, folder, registry, manifest, status):
         source = manifest.get("inputs", {}).get("master_path", {}) if kind == "lmm" else {}
         record = {
-            "kind": kind, "analysis": registry["analysis"], "atlas": registry.get("atlas", ""),
+            "kind": kind, "analysis": registry["analysis"], "atlas": registry.get("atlas") or manifest.get("atlas", ""),
             "roi_statistic": registry.get("roi_statistic", manifest.get("roi_statistic", "mean")),
             "status": status, "result_directory": str(folder),
             "source_master_path": source.get("path", manifest.get("source_master_path", registry.get("master_path", ""))),
@@ -157,10 +316,17 @@ def _canonical(raw, registry, manifest, kind):
     if registry.get("roi_statistic") and statistic != registry["roi_statistic"]:
         raise ValueError(f"ROI statistic disagrees with registry: {registry['analysis']}: {statistic}")
     analysis = registry["analysis"]
-    atlas = registry.get("atlas") or raw.get("atlas") or raw.get("feature_atlas")
+    if registry.get("atlas") and manifest.get("atlas") and registry["atlas"] != manifest["atlas"]:
+        raise ValueError(f"Atlas disagrees between run manifest and registry: {analysis}")
+    # Registry atlas names are user-chosen output labels; source feature_atlas
+    # labels can legitimately differ from them.
+    atlas = registry.get("atlas") or manifest.get("atlas") or raw.get("atlas") or raw.get("feature_atlas")
     if not atlas:
+        name = analysis
+        if kind == "lmm" and _model_metadata(raw, registry, manifest)["link_function"] == "log" and name.endswith("_log"):
+            name = name[:-4]
         suffix = "_" + statistic
-        atlas = analysis[:-len(suffix)] if analysis.endswith(suffix) else analysis
+        atlas = name[:-len(suffix)] if name.endswith(suffix) else name
     roi = raw.get("feature_roi_org") if kind == "spearman" else raw.get("feature_id")
     if not roi and kind == "spearman":
         prefix = str(raw.get("field_name") or "magnE_mean") + "_"
@@ -171,15 +337,21 @@ def _canonical(raw, registry, manifest, kind):
     if not roi:
         raise ValueError(f"Missing ROI identifier in {analysis} {kind} result")
     result = {key: raw.get(key, "") for key in CONFIG}
-    formula = raw.get("full_formula") or raw.get("formula") or raw.get("fixed_formula") or manifest.get("arguments", {}).get("formula")
+    if kind == "lmm":
+        result.update(_formula_metadata(raw, registry, manifest))
+        result["model_id"] = raw.get("model_id", "")
+    formula = result.get("full_formula")
     outcome = (formula.split("~", 1)[0].strip() if formula and "~" in formula else None) if kind == "lmm" else None
     result.update(analysis=analysis, atlas=atlas, roi_statistic=statistic, roi=roi,
                   roi_level=raw.get("roi_level") or raw.get("feature_roi_level") or "unknown",
                   roi_name=raw.get("feature_roi_name") or raw.get("roi_name") or roi,
-                  hemi=raw.get("feature_hemi") or ("LH" if roi.startswith("lh.") else "RH" if roi.startswith("rh.") else ""),
+                  hemi=raw.get("feature_hemi") or raw.get("hemi") or ("LH" if roi.startswith("lh.") else "RH" if roi.startswith("rh.") else "LR" if roi.startswith("lr.") else ""),
                   normalization_method=raw.get("normalization_method") or "unknown",
                   outcome=raw.get("y") or outcome or manifest.get("settings", {}).get("outcome") or manifest.get("outcome") or "unknown",
                   n=number(raw.get("n", raw.get("n_series"))), n_people=number(raw.get("n_people")))
+    result.update({key: raw.get(f"feature_{key}") or raw.get(key) or "" for key in FEATURE_FIELDS})
+    result.update({key: number(raw.get(key)) for key in MISSING_COUNTS})
+    result.update({key: raw.get(key) or "" for key in COHORT_FIELDS})
     return result
 
 
@@ -190,6 +362,15 @@ def _describe_source(provenance, rows):
             raise ValueError(f"Multiple {column} values in one saved analysis: {provenance['analysis']}")
         if values:
             provenance[column] = next(iter(values))
+    if provenance["kind"] == "lmm" and rows:
+        for column in MODEL_FIELDS:
+            provenance[column] = _same(rows, column)
+        provenance["model_descriptors"] = [dict(zip(MODEL_FIELDS, values)) for values in sorted({_key(row, MODEL_FIELDS) for row in rows})]
+        provenance["prediction_mean_basis"] = _same(rows, "prediction_mean_basis")
+        provenance["fits_with_prediction_bounds_violations"] = sum((number(row.get("prediction_outside_bounds_count")) or 0) > 0 for row in rows)
+        provenance["formula_name"] = _same(rows, "formula_name")
+        fields = ("sex_effect_choice", *FORMULA_FIELDS)
+        provenance["model_formulas"] = [dict(zip(fields, values)) for values in sorted({_key(row, fields) for row in rows})]
 
 
 def _load_spearman(reader, root):
@@ -205,9 +386,13 @@ def _load_spearman(reader, root):
         converted = []
         for line, raw in enumerate(rows, 2):
             record = _canonical(raw, registry, manifest, "spearman")
-            record.update(value_type=raw.get("value_type") or "raw", source_table=str(path), source_row=line)
+            record.update(value_type=raw.get("value_type") or "raw", source_table=str(path), source_row=line,
+                          status=raw.get("status") or "ok", reason=raw.get("reason") or "")
             for key in ("rho", "p_value", "p_permutation"):
                 record[key] = number(raw.get(key))
+            # This descriptive quantity is defined by the saved correlation;
+            # derive it in memory for legacy tables and stale copied columns.
+            record["r_squared"] = record["rho"] * record["rho"] if record["rho"] is not None else None
             for key in ("p_value", "p_permutation"):
                 if record[key] is not None and not 0 <= record[key] <= 1:
                     raise ValueError(f"Invalid {key} at {path} row {line}")
@@ -242,9 +427,17 @@ def _load_lmm(reader, root):
         for line, raw in enumerate(rows, 2):
             if not all(raw.get(key) for key in FIT_KEY[:3]):
                 raise ValueError(f"Missing LMM fit key at {path} row {line}")
-            context = {**configs.get(raw["configuration_id"], {}), **raw}
+            context = {**manifest.get("feature_metadata", {}).get(raw["feature_id"], {}),
+                       **configs.get(raw["configuration_id"], {}), **raw}
             record = _canonical(context, registry, manifest, "lmm")
-            record.update(sex_effect_choice=raw.get("sex_effect_choice", ""), fit_backend=raw.get("fit_backend", "unknown"),
+            record.update(_model_metadata(raw, registry, manifest))
+            record.update({key: number(raw.get(key)) for key in PREDICTION_NUMBERS})
+            record.update({key: boolean(raw.get(key)) for key in PREDICTION_FLAGS})
+            record.update({key: number(raw.get(key)) for key in DIAGNOSTIC_NUMBERS})
+            record.update({key: boolean(raw.get(key)) for key in DIAGNOSTIC_FLAGS})
+            record.update({key: raw.get(key) or "" for key in DIAGNOSTIC_TEXT})
+            record["prediction_mean_basis"] = raw.get("prediction_mean_basis")
+            record.update(sex_effect_choice=raw.get("sex_effect_choice", ""),
                           status=raw.get("status", "unknown"), converged=boolean(raw.get("converged")),
                           error=raw.get("error", ""), warnings=raw.get("warnings", ""),
                           source_table=str(path), source_row=line, terms={},
@@ -257,12 +450,14 @@ def _load_lmm(reader, root):
         _describe_source(provenance, list(by_key.values()))
         coef_path = folder / "coefficients.csv"
         if coef_path.is_file():
-            coefs = reader.csv(coef_path)
+            coefs = reader.csv(coef_path, allow_blank=True, required_columns=(*FIT_KEY, "term"))
             _unique(coefs, (*FIT_KEY, "term"), f"LMM coefficient in {coef_path}")
             for line, raw in enumerate(coefs, 2):
                 fit = by_key.get(_key(raw, FIT_KEY))
                 if fit is None:
                     raise ValueError(f"Coefficient has no matching LMM fit: {coef_path} row {line}")
+                model_metadata = _model_metadata(raw, registry, manifest, fit=fit)
+                formula_metadata = _formula_metadata(raw, registry, manifest, fit=fit)
                 term = raw.get("term")
                 if not term:
                     raise ValueError(f"Missing coefficient term at {coef_path} row {line}")
@@ -275,22 +470,35 @@ def _load_lmm(reader, root):
                 else:
                     reader.warnings.append(f"{registry['analysis']}/{fit['roi']}: coefficient row attached to invalid fit; excluded from inference.")
                 full_coefs.append({**raw, **{key: fit[key] for key in VIEW_FIELDS if key not in ("source_table", "source_row")},
-                                   **values, "term": term, "fit_status": fit["status"],
+                                   **model_metadata, **formula_metadata, **values, "term": term, "fit_status": fit["status"],
                                    "source_table": str(coef_path), "source_row": line})
         else:
             reader.warnings.append(f"lmm/{registry['analysis']}: final coefficients.csv is missing.")
         aic_path = folder / "aic/comparisons.csv"
         if aic_path.is_file():
             aic_rows = reader.csv(aic_path)
-            _unique(aic_rows, (*FIT_KEY, "is_null"), f"LMM AIC row in {aic_path}")
+            _unique([row for row in aic_rows if boolean(row.get("is_null")) is not True],
+                    (*FIT_KEY, "is_null"), f"LMM AIC row in {aic_path}")
+            _unique([row for row in aic_rows if boolean(row.get("is_null")) is True],
+                    (*FIT_KEY, "is_null", "cohort_sha256"), f"LMM AIC null row in {aic_path}")
             for line, raw in enumerate(aic_rows, 2):
-                full_aic.append({**raw, "analysis": registry["analysis"], "atlas": provenance["atlas"],
-                                 "source_table": str(aic_path), "source_row": line})
-                if boolean(raw.get("is_null")) is True:
-                    continue
+                is_null = boolean(raw.get("is_null")) is True
                 fit = by_key.get(_key(raw, FIT_KEY))
+                reference = fit if not is_null else next((
+                    row for row in by_key.values()
+                    if row["sex_effect_choice"] == raw.get("sex_effect_choice")
+                    and (not raw.get("cohort_sha256") or row["cohort_sha256"] == raw["cohort_sha256"])
+                ), None)
+                model_metadata = _model_metadata(raw, registry, manifest, fit=reference, null=is_null)
+                formula_metadata = _formula_metadata(raw, registry, manifest, fit=reference, null=is_null)
+                full_aic.append({**raw, **model_metadata, **formula_metadata, "analysis": registry["analysis"], "atlas": provenance["atlas"],
+                                 "source_table": str(aic_path), "source_row": line})
+                if is_null:
+                    continue
                 if fit is None:
                     raise ValueError(f"AIC candidate has no matching fit: {aic_path} row {line}")
+                if raw.get("cohort_sha256") and fit["cohort_sha256"] and raw["cohort_sha256"] != fit["cohort_sha256"]:
+                    raise ValueError(f"AIC candidate cohort differs from its feature fit: {aic_path} row {line}")
                 for key in ("aic_eligible", "aic_provisional", "aic_comparison_available"):
                     fit[key] = boolean(raw.get(key))
                 fit["delta_aic_vs_null"] = number(raw.get("delta_aic_vs_null"))
@@ -357,19 +565,23 @@ def _same(rows, key):
 def _overview(spear, lmm, provenance, alpha):
     groups = defaultdict(list)
     for row in spear:
-        groups["spearman", row["analysis"], ""].append(row)
+        groups[("spearman", row["analysis"], "", "", "", "")].append(row)
     for row in lmm:
-        groups["lmm", row["analysis"], row["sex_effect_choice"]].append(row)
+        groups[("lmm", row["analysis"], row["sex_effect_choice"], *_key(row, MODEL_DIMENSIONS))].append(row)
     result = []
-    for (kind, analysis, sex), rows in sorted(groups.items()):
+    for (kind, analysis, sex, *_), rows in sorted(groups.items()):
         first = rows[0]
         p = lambda row: row.get("p_value") if kind == "spearman" else row["terms"].get("E", {}).get("p_value")
         valid = lambda row: (number(row.get("rho")) is not None and p(row) is not None) if kind == "spearman" else row["status"] == "ok"
         source = next(item for item in provenance if item["kind"] == kind and item["analysis"] == analysis)
         result.append({"kind": kind, "analysis": analysis, "atlas": first["atlas"], "roi_statistic": first["roi_statistic"],
+                       **{key: first.get(key, "") for key in MODEL_FIELDS},
+                       **{key: first.get(key, "") for key in FORMULA_FIELDS},
                        "sex_effect_choice": sex, "n_results": len(rows), "n_valid": sum(valid(r) for r in rows),
                        "significance_term": "rho" if kind == "spearman" else "E",
                        "n_failed": sum(not valid(r) for r in rows),
+                       **(_inference_diagnostics(rows) if kind == "lmm" else
+                          {name: None for name in ("n_converged_without_wald", "n_not_converged", "n_convergence_unknown")}),
                        "n_significant": sum(valid(r) and p(r) is not None and p(r) <= alpha for r in rows),
                        "n_interaction_significant": sum(r["status"] == "ok" and r["terms"].get("E:ef_sf", {}).get("p_value") is not None
                                                          and r["terms"]["E:ef_sf"]["p_value"] <= alpha for r in rows) if kind == "lmm" else None,
@@ -382,7 +594,7 @@ def _overview(spear, lmm, provenance, alpha):
 
 
 def _stability(spear, lmm, alpha):
-    dimensions = ("atlas", "roi_level", "roi", "field_name", "outcome", "asf", "normalization_method", "normalization_column", "dataset_root")
+    dimensions = ("atlas", "roi_level", "roi", "field_name", "outcome", "asf", "normalization_method", "normalization_column", "dataset_root", *MODEL_DIMENSIONS, "full_formula", "null_formula")
     groups = defaultdict(list)
     for row in spear:
         groups[("spearman", *(_key(row, dimensions)), row["value_type"], "", "rho")].append((row, row["rho"], row["p_value"]))
@@ -400,6 +612,7 @@ def _stability(spear, lmm, alpha):
         positive = sum(value > 0 for value in effects)
         negative = sum(value < 0 for value in effects)
         result.append({**dict(zip(("kind", *dimensions, "value_type", "sex_effect_choice", "term"), key)),
+                       "formula_name": _same([row for row, _, _ in items], "formula_name") or "",
                        "n_configurations": len(items), "n_statistics": len({r["roi_statistic"] for r, _, _ in items}),
                        "n_valid": len(effects), "n_unavailable": len(items) - len(effects),
                        "n_significant": sum(p is not None and effect is not None and p <= alpha for _, effect, p in items),
@@ -410,10 +623,38 @@ def _stability(spear, lmm, alpha):
     return result
 
 
+def _run_roots(value, kind):
+    """Resolve one saved run or an ordered sequence without counting aliases twice."""
+    if value is None or isinstance(value, str) and not value:
+        return []
+    if isinstance(value, (str, PathLike)):
+        values = [value]
+    elif isinstance(value, Sequence):
+        values = list(value)
+    else:
+        raise ValueError(f"{kind} run must be a path or a sequence of paths.")
+    roots, seen = [], set()
+    for item in values:
+        if not isinstance(item, (str, PathLike)) or isinstance(item, str) and not item:
+            raise ValueError(f"{kind} run must contain nonempty paths.")
+        root = Path(item).expanduser().resolve()
+        if root in seen:
+            raise ValueError(f"Duplicate {kind} run directory: {root}")
+        seen.add(root)
+        roots.append(root)
+    return roots
+
+
 def build_report(spearman_run, lmm_run, output_dir, alpha=.05, fdr_method="none", title="Analysis review",
                  pdf=False, pdf_terms=("E", "E:ef_sf")):
-    """Generate a new report directory and return its provenance manifest."""
-    if not spearman_run and not lmm_run:
+    """Review one or more saved runs per kind in one fresh HTML/CSV report.
+
+    Runs are combined before source pairing, duplicate-hypothesis checks, and
+    FDR adjustment. Analysis names must be unique across runs of the same kind.
+    """
+    spear_roots = _run_roots(spearman_run, "spearman")
+    lmm_roots = _run_roots(lmm_run, "lmm")
+    if not spear_roots and not lmm_roots:
         raise ValueError("Supply at least one Spearman or LMM run.")
     if not isinstance(alpha, (int, float)) or not math.isfinite(alpha) or not 0 < alpha <= 1:
         raise ValueError("alpha must satisfy 0 < alpha <= 1.")
@@ -428,17 +669,25 @@ def build_report(spearman_run, lmm_run, output_dir, alpha=.05, fdr_method="none"
         pdf_terms = list(dict.fromkeys(pdf_terms))
         if importlib.util.find_spec("matplotlib") is None:
             raise ImportError("--pdf requires matplotlib. Activate simnibs_env and run with its Python, or omit --pdf for HTML/CSV only.")
-    spear_root = Path(spearman_run).expanduser().resolve() if spearman_run else None
-    lmm_root = Path(lmm_run).expanduser().resolve() if lmm_run else None
     reader = _Reader()
-    full_spear, spear = _load_spearman(reader, spear_root) if spear_root else ([], [])
-    full_fits, coefs, aic, lmm = _load_lmm(reader, lmm_root) if lmm_root else ([], [], [], [])
+    full_spear, spear = [], []
+    for root in spear_roots:
+        loaded_full, loaded_view = _load_spearman(reader, root)
+        full_spear.extend(loaded_full)
+        spear.extend(loaded_view)
+    full_fits, coefs, aic, lmm = [], [], [], []
+    for root in lmm_roots:
+        loaded_fits, loaded_coefs, loaded_aic, loaded_view = _load_lmm(reader, root)
+        full_fits.extend(loaded_fits)
+        coefs.extend(loaded_coefs)
+        aic.extend(loaded_aic)
+        lmm.extend(loaded_view)
     if not spear and not lmm:
         raise ValueError("No final aggregate result rows were found in the supplied runs.")
     # A copied/aliased analysis must not silently double-count tests or FDR families.
     for rows, columns, label in (
         (full_spear, ("atlas", "roi_level", "roi_statistic", "roi", *CONFIG, "outcome", "value_type"), "cross-analysis Spearman hypothesis"),
-        (full_fits, ("atlas", "roi_level", "roi_statistic", "roi", *CONFIG, "outcome", "sex_effect_choice", "model_id"), "cross-analysis LMM fit"),
+        (full_fits, ("atlas", "roi_level", "roi_statistic", "roi", *CONFIG, "outcome", "sex_effect_choice", "model_id", *MODEL_DIMENSIONS), "cross-analysis LMM fit"),
     ):
         identities = ({**row, "source_identity": row.get("source_master_sha256") or row.get("source_master_path") or row["analysis"]} for row in rows)
         _unique(identities, ("source_identity", *columns), label)
@@ -461,22 +710,43 @@ def build_report(spearman_run, lmm_run, output_dir, alpha=.05, fdr_method="none"
         fit = enriched[(row["analysis"], *_key(row, FIT_KEY))]
         row.update({key: fit[key] for key in ("roi_level", "roi_name", "normalization_method", "normalization_column", "hemi")})
     failed = sum(row["status"] != "ok" for row in lmm)
+    inference_diagnostics = _inference_diagnostics(lmm)
+    reason_groups = defaultdict(int)
+    for row in lmm:
+        if row["status"] != "ok":
+            reason_groups[_key(row, ("link_function", "sex_effect_choice", "error_type", "error"))] += 1
+    inference_failure_reasons = [{**dict(zip(("link_function", "sex_effect_choice", "error_type", "error"), key)), "n_fits": value}
+                                 for key, value in sorted(reason_groups.items())]
     if failed:
-        reader.warnings.append(f"{failed:,} regression fits lack valid coefficient inference. Convergence alone is not a validity filter.")
+        reader.warnings.append(
+            f"{failed:,} regression fits lack valid coefficient inference: "
+            f"{inference_diagnostics['n_converged_without_wald']:,} converged, "
+            f"{inference_diagnostics['n_not_converged']:,} did not converge, "
+            f"{inference_diagnostics['n_convergence_unknown']:,} have unknown convergence. "
+            "Convergence alone does not establish valid Wald inference.")
+        for reason in inference_failure_reasons:
+            diagnostic = ": ".join(value for value in (reason["error_type"], reason["error"]) if value) or "Saved reason unavailable"
+            reader.warnings.append(f"Unavailable Wald inference ({reason['link_function']}, sex={reason['sex_effect_choice']}): {reason['n_fits']:,} fits; {diagnostic}")
     provisional = sum(row["aic_provisional"] is True for row in lmm)
     if provisional:
         reader.warnings.append(f"{provisional:,} ROI AIC comparisons are provisional; AIC eligibility is separate from coefficient-inference validity.")
+    outside_bounds = sum((row.get("prediction_outside_bounds_count") or 0) > 0 for row in lmm)
+    if outside_bounds:
+        reader.warnings.append(f"{outside_bounds:,} regression fits have predicted means outside baseline-specific CGI-change bounds; coefficient-inference validity is recorded separately.")
     reader.warnings = list(dict.fromkeys(reader.warnings))
     overview = _overview(spear, lmm, reader.provenance, alpha)
     stability = _stability(spear, lmm, alpha)
     generated = datetime.now(ZoneInfo("America/Chicago")).isoformat()
     summary = {"title": title, "generated_at": generated, "alpha": alpha, "fdr_method": fdr_method,
                "fdr_description": FDR_DESCRIPTION, "warnings": reader.warnings,
+               "inference_diagnostics": inference_diagnostics, "inference_failure_reasons": inference_failure_reasons,
                "pdf_enabled": bool(pdf), "pdf_terms": list(pdf_terms) if pdf else [],
-               "spearman_run": str(spear_root) if spear_root else None, "lmm_run": str(lmm_root) if lmm_root else None}
+               "spearman_run": "; ".join(map(str, spear_roots)) or None,
+               "lmm_run": "; ".join(map(str, lmm_roots)) or None,
+               "spearman_runs": list(map(str, spear_roots)), "lmm_runs": list(map(str, lmm_roots))}
     # Keep browser data compact; full original metadata is retained in CSV exports.
-    compact_spear = [{key: row.get(key) for key in (*VIEW_FIELDS, "value_type", "rho", "p_value", "p_permutation", "q_value", "q_permutation")} for row in spear]
-    compact_lmm = [{key: row.get(key) for key in (*VIEW_FIELDS, "sex_effect_choice", "fit_backend", "status", "converged", "error", "warnings",
+    compact_spear = [{key: row.get(key) for key in (*VIEW_FIELDS, "value_type", "status", "reason", "rho", "r_squared", "p_value", "p_permutation", "q_value", "q_permutation")} for row in spear]
+    compact_lmm = [{key: row.get(key) for key in (*VIEW_FIELDS, *MODEL_FIELDS, *FORMULA_FIELDS, "model_id", *PREDICTION_NUMBERS, *PREDICTION_FLAGS, *DIAGNOSTIC_NUMBERS, *DIAGNOSTIC_FLAGS, *DIAGNOSTIC_TEXT, "prediction_mean_basis", "sex_effect_choice", "status", "converged", "error", "warnings",
                                                 "aic_eligible", "aic_provisional", "aic_comparison_available", "delta_aic_vs_null", "terms")} for row in lmm]
     payload = {"summary": summary, "overview": overview, "provenance": reader.provenance, "spearman": compact_spear, "lmm": compact_lmm}
     template_path = Path(__file__).with_name("report_template.html")

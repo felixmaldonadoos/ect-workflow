@@ -30,7 +30,8 @@ def parse_args(argv=None):
     datasets.add_argument("--all-datasets", dest="all_datasets", action="store_true", help="Pool source datasets within each other configuration (default); duplicate sample keys are rejected.")
     datasets.add_argument("--separate-datasets", dest="all_datasets", action="store_false", help="Analyze source datasets separately within each configuration.")
     parser.set_defaults(all_datasets=True)
-    parser.add_argument("--missing", choices=("error", "drop"), default="error", help="Reject incomplete rows, or drop complete cases jointly across all selected families with an audit.")
+    parser.add_argument("--missing", choices=("error", "drop", "per-feature"), default="error",
+                        help="Reject missing data (error), use joint complete cases (drop), or finite pairs per predictor (per-feature); untestable predictors retain NaN statistics and an audited reason.")
     parser.add_argument("--n-permutations", type=int, default=9999)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--batch-size", type=int, default=256)

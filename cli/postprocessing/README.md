@@ -193,3 +193,50 @@ The launcher accepts `SIMNIBS_PYTHON` or
 `p32903`, `short`, one CPU, 4 GB, and 30 minutes. Analysis is sequential with
 one numerical-library thread. Logs default to
 `<master parent>/logs/correlations/`, overridden by `CORRELATIONS_LOG_DIR`.
+
+## Export a saved Spearman batch to NIfTI
+
+`spearman_to_nifti.py` reads a saved batch's `input_masters.tsv`, `masters.tsv`,
+completed analysis manifests, and `spearman.csv` files. It paints each saved
+signed `rho` onto the corresponding Yeo label, HCP parcel, or HCP cortex group.
+It does not reopen clinical masters or recalculate correlations.
+
+```bash
+RUN=/projects/p32903/Alex2/results/analysis/spearman_cgi_change_qoi/spearman_20261208_140516_5580307
+EXPORTER=/projects/p32903/Alex2/ect-workflow/cli/postprocessing/spearman_to_nifti.sh
+
+bash "$EXPORTER" --run-dir "$RUN" --dry-run
+bash "$EXPORTER" --run-dir "$RUN"
+```
+
+The Bash launcher runs locally and accepts `SIMNIBS_PYTHON` or
+`CONDA_INIT_SCRIPT` / `SIMNIBS_CONDA_ENV`, defaulting to `simnibs_env`.
+Use `SPEARMAN_NIFTI_SCRIPT_DIR` to select another checkout. The Python CLI can
+also run directly with an interpreter that provides NumPy, pandas, and nibabel;
+the exporter does not import SimNIBS.
+
+Each registry row is exported separately, grouping by
+`asf × model_type_dir × step × threshold`. Raw and scaled results go into
+distinct files. The filename includes the ROI statistic so mean, trimmed-mean,
+and percentile analyses remain separate:
+
+```text
+<run>/mri/<atlas>_<roi_statistic>_<asf>_<model>_<step>_<threshold>_<raw|scaled>.nii.gz
+<run>/mri/hcp_parcel_mean_asf_5_skin_double_step_0_80_raw.nii.gz
+```
+
+The example batch produces 216 volumes: nine atlas/statistic analyses,
+12 configurations each, and two value families. Maps are 3D float32, contain
+all signed coefficients without significance filtering or smoothing, and use
+zero background with display limits `[-1, 1]`. HCP cortex values fill the union
+of the saved member parcels in the corresponding hemisphere.
+
+Each atlas retains its native voxel grid and spatial transforms: HCP uses
+MNI152NLin2009cAsym, while Yeo uses FSL MNI152. These are distinct templates;
+view each output with its corresponding anatomical background. The bundled
+HCP atlas and lookup are documented in [`atlases/hcp/mni`](../../atlases/hcp/mni/).
+
+All label mappings and output names are checked before writing. `--dry-run`
+writes nothing; `--overwrite` permits replacement of matching exported files.
+The completion manifest at `mri/manifest.json` records source tables, atlas
+provenance and spatial references, configurations, and output filenames.

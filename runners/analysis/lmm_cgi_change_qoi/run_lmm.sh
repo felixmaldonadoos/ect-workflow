@@ -3,12 +3,12 @@
 #SBATCH --account=p32903
 #SBATCH --partition=short
 #SBATCH --nodes=1
-#SBATCH --ntasks=1
+#SBATCH --ntasks=12
 #SBATCH --cpus-per-task=1
-#SBATCH --mem=1G
-#SBATCH --time=00:30:00
-#SBATCH --output=/projects/p32903/Alex2/ect-workflow/runners/analysis/lmm_cgi_change_qoi/lmm_%j.out
-#SBATCH --error=/projects/p32903/Alex2/ect-workflow/runners/analysis/lmm_cgi_change_qoi/lmm_%j.err
+#SBATCH --mem-per-cpu=2G
+#SBATCH --time=02:00:00
+#SBATCH --output=/projects/p32903/Alex2/ect-workflow/runners/analysis/lmm_cgi_change_qoi/logs/lmm_%j.out
+#SBATCH --error=/projects/p32903/Alex2/ect-workflow/runners/analysis/lmm_cgi_change_qoi/logs/lmm_%j.err
 
 # Submit with: sbatch runners/analysis/lmm_cgi_change_qoi/run_lmm.sh /path/to/masters.tsv
 # Existing masters only. Preparation, fits, and finalization stay in this job.
@@ -18,9 +18,16 @@ set -euo pipefail
 REPO_ROOT="${ECT_WORKFLOW_ROOT:-/projects/p32903/Alex2/ect-workflow}"
 RESULTS_ROOT="${RESULTS_ROOT:-/projects/p32903/Alex2/results/analysis/lmm_cgi_change_qoi}"
 FIELD_NAME="${FIELD_NAME:-magnE_mean}"
-SEX_EFFECT="${SEX_EFFECT:-both}"
+MISSING="${MISSING:-error}"
+SEX_EFFECT="${SEX_EFFECT:-fixed}"
+LINK_FUNCTIONS="${LINK_FUNCTIONS-identity}"
+MODEL_COMPARISON="${MODEL_COMPARISON:-none}"
 FORMULA="${FORMULA:-}"
 NULL_FORMULA="${NULL_FORMULA:-}"
+FIXED_FORMULA="${FIXED_FORMULA:-}"
+FIXED_NULL_FORMULA="${FIXED_NULL_FORMULA:-}"
+RANDOM_FORMULA="${RANDOM_FORMULA:-}"
+RANDOM_NULL_FORMULA="${RANDOM_NULL_FORMULA:-}"
 MAX_PARALLEL="${SLURM_NTASKS:-1}"
 
 if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then
@@ -51,11 +58,35 @@ export MASTERS_TSV
 mapfile -t MASTERS <<< "$MASTER_ROWS"
 echo "Master registry: $MASTERS_TSV (${#MASTERS[@]} analyses)"
 case "$SEX_EFFECT" in fixed|random|both) ;; *) echo 'SEX_EFFECT must be fixed, random, or both.' >&2; exit 1 ;; esac
-if { [[ -n "$FORMULA" ]] && [[ -z "$NULL_FORMULA" ]]; } ||
-   { [[ -z "$FORMULA" ]] && [[ -n "$NULL_FORMULA" ]]; }; then
-    echo 'Set both FORMULA and NULL_FORMULA, or leave both unset for the existing presets.' >&2
-    exit 1
-fi
+case "$MODEL_COMPARISON" in none|auto) ;; *) echo 'MODEL_COMPARISON must be none or auto.' >&2; exit 2 ;; esac
+read -r -a LINKS <<< "${LINK_FUNCTIONS//$'\n'/ }"
+(( ${#LINKS[@]} > 0 )) || { echo 'LINK_FUNCTIONS must contain identity and/or log.' >&2; exit 2; }
+declare -A SEEN_LINKS=() ANALYSIS_NAMES=()
+for link in "${LINKS[@]}"; do
+    case "$link" in identity|log) ;; *) echo 'LINK_FUNCTIONS supports identity and log only.' >&2; exit 2 ;; esac
+    [[ -z "${SEEN_LINKS[$link]:-}" ]] || { echo "Duplicate LINK_FUNCTIONS entry: $link" >&2; exit 2; }
+    SEEN_LINKS[$link]=1
+done
+ANALYSES=()
+for row in "${MASTERS[@]}"; do
+    IFS=$'\t' read -r name atlas statistic master <<< "$row"
+    for link in "${LINKS[@]}"; do
+        analysis="$name"
+        [[ "$link" == identity ]] || analysis="${name}_log"
+        [[ -z "${ANALYSIS_NAMES[$analysis]:-}" ]] || { echo "Analysis name collision: $analysis" >&2; exit 2; }
+        ANALYSIS_NAMES[$analysis]=1
+        ANALYSES+=("$analysis"$'\t'"$atlas"$'\t'"$statistic"$'\t'"$master"$'\t'"$link")
+    done
+done
+for prefix in '' FIXED_ RANDOM_; do
+    formula_key="${prefix}FORMULA"
+    null_key="${prefix}NULL_FORMULA"
+    if { [[ -n "${!formula_key}" ]] && [[ -z "${!null_key}" ]]; } ||
+       { [[ -z "${!formula_key}" ]] && [[ -n "${!null_key}" ]]; }; then
+        echo "Set both $formula_key and $null_key, or leave both unset." >&2
+        exit 1
+    fi
+done
 
 if [[ -n "${SIMNIBS_PYTHON:-}" ]]; then
     ANALYSIS_PYTHON="$SIMNIBS_PYTHON"
@@ -70,22 +101,74 @@ export PYTHONDONTWRITEBYTECODE=1 MPLBACKEND=Agg
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
 
 RUN_DIR="$RESULTS_ROOT/lmm_$(TZ=America/Chicago date +%Y%m%d_%H%M%S)_${SLURM_JOB_ID:-local}"
+export RESULTS_DIR="$RUN_DIR"
+COMMON_ARGS=(--field-name "$FIELD_NAME" --sex-effect "$SEX_EFFECT" --missing "$MISSING" --all-datasets)
+if [[ "$MODEL_COMPARISON" != none ]]; then
+    COMMON_ARGS+=(--model-comparison "$MODEL_COMPARISON")
+fi
+if [[ -n "$FORMULA" ]]; then
+    COMMON_ARGS+=(--formula "$FORMULA" --null-formula "$NULL_FORMULA")
+fi
+for mode in fixed random; do
+    formula_key="${mode^^}_FORMULA"
+    null_key="${mode^^}_NULL_FORMULA"
+    if [[ -n "${!formula_key}" ]]; then
+        COMMON_ARGS+=("--$mode-formula" "${!formula_key}" "--$mode-null-formula" "${!null_key}")
+    fi
+done
+echo "Maximum concurrent atlas/statistic/link analyses: $MAX_PARALLEL"
+
+# Design checks are independent of the Gaussian link. Validate each source
+# master once, under the same allocation limit, before creating batch outputs.
+# Preparation validates the source and designs again before freezing its run.
+PREFLIGHT_PIDS=()
+preflight_failure=0
+for row in "${MASTERS[@]}"; do
+    IFS=$'\t' read -r name atlas statistic master <<< "$row"
+    echo "Validating LMM designs for $name: $master"
+    if (( MAX_PARALLEL == 1 )); then
+        "$ANALYSIS_PYTHON" -B -u "$RUNNER" \
+            --master-path "$master" --analysis-name "$name" --atlas "$atlas" \
+            --link-function "${LINKS[0]}" "${COMMON_ARGS[@]}" --dry-run > /dev/null
+    else
+        srun --exclusive --exact --nodes=1 --ntasks=1 --cpus-per-task=1 --mem=0 \
+            "$ANALYSIS_PYTHON" -B -u "$RUNNER" \
+            --master-path "$master" --analysis-name "$name" --atlas "$atlas" \
+            --link-function "${LINKS[0]}" "${COMMON_ARGS[@]}" --dry-run > /dev/null &
+        PREFLIGHT_PIDS+=("$!")
+        if (( ${#PREFLIGHT_PIDS[@]} >= MAX_PARALLEL )); then
+            for pid in "${PREFLIGHT_PIDS[@]}"; do
+                wait "$pid" || preflight_failure=$?
+            done
+            PREFLIGHT_PIDS=()
+            (( preflight_failure == 0 )) || break
+        fi
+    fi
+done
+for pid in "${PREFLIGHT_PIDS[@]}"; do
+    wait "$pid" || preflight_failure=$?
+done
+if (( preflight_failure != 0 )); then
+    echo "LMM design validation failed (exit $preflight_failure); no batch outputs were created." >&2
+    exit "$preflight_failure"
+fi
+
 mkdir -p -- "$RESULTS_ROOT"
 mkdir -- "$RUN_DIR"
 RUN_DIR="$(realpath -- "$RUN_DIR")"
 export RESULTS_DIR="$RUN_DIR"
 cp -- "$MASTERS_TSV" "$RUN_DIR/input_masters.tsv"
 printf 'analysis\tatlas\troi_statistic\tmaster_path\n' > "$RUN_DIR/masters.tsv"
-COMMON_ARGS=(--field-name "$FIELD_NAME" --sex-effect "$SEX_EFFECT" --all-datasets)
-if [[ -n "$FORMULA" ]]; then
-    COMMON_ARGS+=(--formula "$FORMULA" --null-formula "$NULL_FORMULA")
-fi
-echo "Maximum concurrent atlas/statistic masters: $MAX_PARALLEL"
+printf 'analysis\tatlas\troi_statistic\tlink_function\tdistribution_family\tmaster_path\n' > "$RUN_DIR/analyses.tsv"
 
 # Save the full validated registry before starting any analysis processes.
 for row in "${MASTERS[@]}"; do
     IFS=$'\t' read -r name atlas statistic master <<< "$row"
     printf '%s\t%s\t%s\t%s\n' "$name" "$atlas" "$statistic" "$master" >> "$RUN_DIR/masters.tsv"
+done
+for row in "${ANALYSES[@]}"; do
+    IFS=$'\t' read -r name atlas statistic master link <<< "$row"
+    printf '%s\t%s\t%s\t%s\tgaussian\t%s\n' "$name" "$atlas" "$statistic" "$link" "$master" >> "$RUN_DIR/analyses.tsv"
 done
 
 if (( MAX_PARALLEL > 1 )); then
@@ -94,7 +177,7 @@ fi
 MASTER_PIDS=()
 inflight=0
 failure=0
-for row in "${MASTERS[@]}"; do
+for row in "${ANALYSES[@]}"; do
     if (( inflight >= MAX_PARALLEL )); then
         if wait -n; then
             inflight=$((inflight - 1))
@@ -110,17 +193,19 @@ for row in "${MASTERS[@]}"; do
             fi
         fi
     fi
-    IFS=$'\t' read -r name atlas statistic master <<< "$row"
-    echo "Running LMM for $name: $master"
+    IFS=$'\t' read -r name atlas statistic master link <<< "$row"
+    echo "Running LMM for $name (link=$link): $master"
     if (( MAX_PARALLEL == 1 )); then
         "$ANALYSIS_PYTHON" -B -u "$RUNNER" \
-            --master-path "$master" --analysis-name "$name" "${COMMON_ARGS[@]}"
+            --master-path "$master" --analysis-name "$name" --atlas "$atlas" \
+            --link-function "$link" "${COMMON_ARGS[@]}"
     else
         echo "Logs: $RUN_DIR/logs/$name.out and $RUN_DIR/logs/$name.err"
         # Each master owns one CPU; steps share the job's total memory allocation.
         srun --exclusive --exact --nodes=1 --ntasks=1 --cpus-per-task=1 --mem=0 \
             "$ANALYSIS_PYTHON" -B -u "$RUNNER" \
-            --master-path "$master" --analysis-name "$name" "${COMMON_ARGS[@]}" \
+            --master-path "$master" --analysis-name "$name" --atlas "$atlas" \
+            --link-function "$link" "${COMMON_ARGS[@]}" \
             > "$RUN_DIR/logs/$name.out" 2> "$RUN_DIR/logs/$name.err" &
         MASTER_PIDS+=("$!")
         inflight=$((inflight + 1))

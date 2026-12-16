@@ -51,3 +51,52 @@ Shared analysis settings remain at the top of `run_correlations.sh`, including
 `BATCH_SIZE`, and `MISSING`. Datasets are pooled and both raw/scaled features
 are analyzed by default. Resource directives and submission-directory log
 locations retain the script's configured behavior.
+
+## Missing ROI measurements
+
+Use `MISSING=per-feature` for masters that retain unavailable ROI measurements
+as `NaN`, including CAB-NP volume masters:
+
+```bash
+MISSING=per-feature sbatch --export=ALL \
+  runners/analysis/spearman_cgi_change_qoi/run_correlations.sh "$MASTERS_TSV"
+```
+
+Each ROI uses observations with a measured predictor and outcome. A missing
+measurement in one ROI does not remove observations from other ROIs. Results
+retain every selected ROI, with sample counts and explicit statuses/reasons;
+unavailable correlations have `NaN` statistics. Permutation and sample audits
+record the observations actually used for each result. No values are imputed.
+
+`MISSING=error` remains the default. The existing `MISSING=drop` mode removes
+incomplete observations jointly across all selected ROIs, so it is unsuitable
+when any selected ROI is entirely missing.
+
+## Export saved coefficients for visualization
+
+Convert every atlas/statistic row in a completed batch to NIfTI:
+
+```bash
+RUN=/projects/p32903/Alex2/results/analysis/spearman_cgi_change_qoi/spearman_20261208_140516_5580307
+EXPORTER=/projects/p32903/Alex2/ect-workflow/cli/postprocessing/spearman_to_nifti.sh
+
+bash "$EXPORTER" --run-dir "$RUN" --dry-run
+bash "$EXPORTER" --run-dir "$RUN"
+```
+
+The exporter reads saved results without requiring the original clinical
+masters. It writes 216 NIfTIs for this batch under `$RUN/mri`, separating
+atlas, ROI statistic, `asf`, model, step, threshold, and raw/scaled values.
+For example:
+
+```text
+mri/hcp_parcel_mean_asf_5_skin_double_step_0_80_raw.nii.gz
+```
+
+Every label receives its saved signed `rho`, including nonsignificant values.
+HCP cortex coefficients fill their saved member parcel unions. HCP outputs
+retain the HCP MNI152NLin2009cAsym grid; Yeo outputs retain FSL MNI152 geometry.
+Use the corresponding viewing background for each atlas. Add `--overwrite`
+to replace matching exports. See the
+[postprocessing guide](../../../cli/postprocessing/README.md#export-a-saved-spearman-batch-to-nifti)
+for output conventions, environment settings, and provenance details.

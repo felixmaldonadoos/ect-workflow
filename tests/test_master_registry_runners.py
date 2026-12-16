@@ -62,16 +62,22 @@ def registry_job(tmp_path):
         position = 3
         while position < len(arguments):
             name = arguments[position]
-            if name == '--all-datasets':
+            if name in ('--all-datasets', '--dry-run'):
                 flags.append(name)
                 position += 1
             else:
                 options[name] = arguments[position + 1]
                 position += 2
-        with Path(os.environ['REGISTRY_RUNNER_CAPTURE']).open('a') as stream:
+        dry_run = '--dry-run' in flags
+        capture_key = 'REGISTRY_PREFLIGHT_CAPTURE' if dry_run else 'REGISTRY_RUNNER_CAPTURE'
+        with Path(os.environ[capture_key]).open('a') as stream:
             stream.write(json.dumps({'runner': str(runner), 'options': options,
                                      'flags': flags, 'results_dir': os.environ.get('RESULTS_DIR'),
                                      'registry': os.environ.get('MASTERS_TSV')}) + '\n')
+        if dry_run:
+            assert not Path(os.environ['RESULTS_DIR']).exists()
+            print('{}')
+            raise SystemExit(0)
         if os.environ.get('REGISTRY_RUNNER_FAIL'):
             raise SystemExit(23)
         if runner.name == 'lmm.py':
@@ -93,10 +99,13 @@ def registry_job(tmp_path):
         **os.environ, "ECT_WORKFLOW_ROOT": str(ROOT),
         "SIMNIBS_PYTHON": str(interpreter), "MASTERS_TSV": str(registry),
         "REGISTRY_RUNNER_CAPTURE": str(capture), "SLURM_JOB_ID": "test_job",
+        "REGISTRY_PREFLIGHT_CAPTURE": str(tmp_path / "preflight calls.jsonl"),
         "SLURM_NTASKS": "1",
         "FIELD_NAME": "magnE_mean", "OUTCOME": "cgi_change", "VALUES": "both",
         "N_PERMUTATIONS": "17", "SEED": "7", "BATCH_SIZE": "5",
         "MISSING": "error", "SEX_EFFECT": "both", "FORMULA": "", "NULL_FORMULA": "",
+        "FIXED_FORMULA": "", "FIXED_NULL_FORMULA": "", "RANDOM_FORMULA": "", "RANDOM_NULL_FORMULA": "",
+        "LINK_FUNCTIONS": "identity",
         # Per-atlas overrides must no longer choose inputs independently.
         "YEO_MASTER_PATH": "/unused/stale-yeo.csv",
         "HCP_PARCEL_MASTER_PATH": "/unused/stale-parcel.csv",
@@ -214,3 +223,62 @@ def test_analysis_failure_stops_the_remaining_registry_rows(registry_job, kind):
     assert len(recorded(registry_job)) == 1
     assert "All correlations complete:" not in completed.stdout
     assert "All LMM runs complete:" not in completed.stdout
+
+
+@pytest.mark.parametrize("kind", RUNNERS)
+def test_per_feature_missing_policy_reaches_every_master_and_preflight(registry_job, kind):
+    completed = launch(registry_job, kind, overrides={"MISSING": "per-feature"})
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert all(call["options"]["--missing"] == "per-feature" for call in recorded(registry_job))
+    if kind == "lmm":
+        path = Path(registry_job.environment["REGISTRY_PREFLIGHT_CAPTURE"])
+        previews = [json.loads(line) for line in path.read_text().splitlines()]
+        assert len(previews) == len(registry_job.rows)
+        assert all(call["options"]["--missing"] == "per-feature" for call in previews)
+
+
+def test_lmm_links_expand_result_registry_without_duplicating_source_masters(registry_job):
+    fixture = registry_job
+    completed = launch(fixture, "lmm", overrides={"LINK_FUNCTIONS": "identity log"})
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    calls = recorded(fixture)
+    assert len(calls) == 18
+    previews = [json.loads(line) for line in Path(fixture.environment["REGISTRY_PREFLIGHT_CAPTURE"]).read_text().splitlines()]
+    assert len(previews) == 9
+    batch = Path(calls[0]["results_dir"])
+    with (batch / "masters.tsv").open(newline="") as stream:
+        sources = list(csv.DictReader(stream, delimiter="\t"))
+    with (batch / "analyses.tsv").open(newline="") as stream:
+        analyses = list(csv.DictReader(stream, delimiter="\t"))
+    assert len(sources) == 9 and len(analyses) == 18
+    assert len({row["analysis"] for row in analyses}) == 18
+    for row, identity, logarithmic in zip(fixture.rows, calls[::2], calls[1::2]):
+        name = f"{row['atlas']}_{row['roi_statistic']}"
+        assert identity["options"]["--analysis-name"] == name
+        assert logarithmic["options"]["--analysis-name"] == name + "_log"
+        assert identity["options"]["--master-path"] == logarithmic["options"]["--master-path"]
+        assert identity["options"]["--link-function"] == "identity"
+        assert logarithmic["options"]["--link-function"] == "log"
+        assert logarithmic["options"]["--atlas"] == row["atlas"]
+    assert {row["distribution_family"] for row in analyses} == {"gaussian"}
+
+
+@pytest.mark.parametrize("links", ["", "identity identity", "logit", "identity log identity"])
+def test_lmm_invalid_links_fail_before_outputs(registry_job, links):
+    completed = launch(registry_job, "lmm", overrides={"LINK_FUNCTIONS": links})
+    assert completed.returncode != 0
+    assert not registry_job.capture.exists()
+    assert not (registry_job.root / "lmm results").exists()
+
+
+def test_lmm_expanded_name_collisions_fail_before_outputs(registry_job):
+    fixture = registry_job
+    rows = [dict(row) for row in fixture.rows]
+    rows[1].update(atlas=rows[0]["atlas"], roi_statistic=rows[0]["roi_statistic"] + "_log")
+    fixture.paths[1].write_text("roi_statistic,person_id,series_num\nmean_log,fixture,1\n")
+    write_registry(fixture.registry, rows)
+    completed = launch(fixture, "lmm", overrides={"LINK_FUNCTIONS": "identity log"})
+    assert completed.returncode != 0
+    assert "collision" in completed.stderr
+    assert not fixture.capture.exists()
+    assert not (fixture.root / "lmm results").exists()

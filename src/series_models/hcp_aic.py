@@ -16,7 +16,7 @@ import pandas as pd
 
 from .aic import _boolean, _eligibility, _number
 from .cohort import canonical_cohort, cohort_sha256
-from .model_spec import get_model_spec, resolve_formula_options
+from .model_spec import get_model_spec, model_descriptor, resolve_formula_options
 
 
 CONFIGURATION_COLUMNS = [
@@ -24,6 +24,8 @@ CONFIGURATION_COLUMNS = [
 ]
 MODEL_VARIANT = "baseline_dose"
 FORMULA_OPTIONS = ("include_baseline", "include_ef_interaction", "age_sex_interaction")
+MODEL_FIELDS = ("link_function", "distribution_family", "fit_backend", "estimation_convention",
+                "coefficient_scale", "backend_version")
 REFERENCE_CONTEXT_COLUMNS = [
     *CONFIGURATION_COLUMNS, "configuration_id", "cohort_id", "cohort_sha256",
     "dataset_mode", "source_dataset_roots", "source_dataset_counts", "n_series",
@@ -31,20 +33,26 @@ REFERENCE_CONTEXT_COLUMNS = [
 ]
 
 
-def _model_spec(sex_effect, *, null, levels, options, supplied=None, data=None, require_counts=True):
+def _model_spec(sex_effect, *, null, levels, options, link_function="identity", supplied=None, data=None, require_counts=True):
     """Resolve Patsy counts from data, or verify a supplied compiled specification."""
     expected = get_model_spec(sex_effect, null=null, sex_levels=levels, model_variant=MODEL_VARIANT,
-                              data=data, **options)
+                              data=data, link_function=link_function, **options)
     spec = expected if supplied is None else dict(supplied)
     if supplied is not None:
         for name in ("model_id", "fixed_formula", "model_variant", "sex_effect_choice", "sex_effect",
                      "fit_backend", *FORMULA_OPTIONS):
             if spec.get(name) != expected[name]:
                 raise ValueError(f"Supplied HCP AIC model specification differs in {name}")
+        for name in MODEL_FIELDS:
+            if name in spec or link_function != "identity":
+                if str(spec.get(name)) != str(expected[name]):
+                    raise ValueError(f"Supplied HCP AIC model specification differs in {name}")
         if levels is not None and spec.get("sex_levels") not in (None, levels):
             raise ValueError("Supplied HCP AIC model sex_levels differ from the shared cohort")
         if expected["fixed_terms"] is not None and spec.get("fixed_terms") != expected["fixed_terms"]:
             raise ValueError("Supplied HCP AIC fixed terms differ from the requested model specification")
+        # Old compiled identity specifications predate the additive descriptor.
+        spec = {**{name: expected[name] for name in MODEL_FIELDS}, **spec}
     if require_counts:
         terms = spec.get("fixed_terms")
         if (not isinstance(terms, list) or not terms or len(set(terms)) != len(terms)
@@ -78,6 +86,12 @@ def _check_status(row: pd.Series, spec: dict, cohort: pd.DataFrame, digest: str)
     for name in FORMULA_OPTIONS:
         if name in row and pd.notna(row[name]) and _boolean(row[name]) != spec[name]:
             raise ValueError(f"HCP AIC {name} differs from the requested model specification")
+    for name in MODEL_FIELDS:
+        if name in row and pd.notna(row[name]):
+            if str(row[name]) != str(spec[name]):
+                raise ValueError(f"HCP AIC {name} differs from the requested model specification")
+        elif spec["link_function"] != "identity":
+            raise ValueError(f"HCP AIC log model is missing {name}")
     if "formula" in row and pd.notna(row["formula"]) and row["formula"] != spec["fixed_formula"]:
         raise ValueError("HCP AIC formula differs from the requested model specification")
     for name in ("fixed_terms", "sex_levels"):
@@ -121,14 +135,47 @@ def _assess(row: pd.Series, spec: dict, cohort: pd.DataFrame, *, null: bool,
     )
     if _boolean(row.get("reml")) is not False or row.get("fit_method") != "ML":
         reasons.append("ml_required")
+    if spec.get("link_function", "identity") == "log" and _boolean(row.get("likelihood_valid")) is not True:
+        reasons.append("likelihood_invalid")
     return reasons, caveats
+
+
+def unavailable_hcp_comparisons(feature_status, null_status, *, sex_effect, reason,
+                                cohort_digest, n_observations, **model_options):
+    """Keep unfit ROI cohorts visible without inventing likelihood comparisons."""
+    descriptor = model_descriptor(sex_effect, **model_options)
+    records = []
+    for _, row in feature_status.iterrows():
+        if (row.get("cohort_sha256") != cohort_digest
+                or int(row["n_observations"]) != n_observations):
+            raise ValueError("Unavailable HCP AIC status differs from its feature cohort")
+        record = row.to_dict()
+        record.update(**descriptor, is_null=False, models_nested=None,
+                      aic_eligible=False, ineligible_reasons=json.dumps([reason]), caveats="[]",
+                      aic_provisional=False, null_aic_eligible=False,
+                      null_ineligible_reasons=json.dumps([reason]), aic_comparison_available=False,
+                      delta_aic_vs_null=np.nan, delta_aic=np.nan, aic_weight=np.nan,
+                      aic_rank_within_configuration=np.nan)
+        records.append(record)
+    reference = dict(null_status)
+    first = feature_status.iloc[0]
+    reference.update({name: first[name] for name in REFERENCE_CONTEXT_COLUMNS if name in first})
+    reference.update(**descriptor, feature_id="null", sex_effect_choice=sex_effect,
+                     is_null=True, models_nested=None, aic_eligible=False,
+                     ineligible_reasons=json.dumps([reason]), caveats="[]", aic_provisional=False,
+                     null_aic_eligible=False, null_ineligible_reasons=json.dumps([reason]),
+                     aic_comparison_available=False, delta_aic_vs_null=np.nan,
+                     delta_aic=np.nan, aic_weight=np.nan, aic_rank_within_configuration=np.nan)
+    records.append(reference)
+    return pd.DataFrame(records)
 
 
 def compare_hcp_models(feature_status: pd.DataFrame, null_status: dict, *,
                        sex_effect: str, cohort: pd.DataFrame,
                        include_baseline: bool = True, include_ef_interaction: bool = True,
                        age_sex_interaction: bool = False, formula=None, null_formula=None,
-                       full_spec=None, null_spec=None, cohort_columns=None, feature_data=None) -> pd.DataFrame:
+                       full_spec=None, null_spec=None, cohort_columns=None, feature_data=None,
+                       link_function="identity", cohort_options=None) -> pd.DataFrame:
     """Rank ROI candidates and a null reference within each HCP configuration.
 
     Weights include the null reference. ``delta_aic_vs_null`` is candidate AIC
@@ -141,8 +188,18 @@ def compare_hcp_models(feature_status: pd.DataFrame, null_status: dict, *,
     """
     options = resolve_formula_options(include_baseline=include_baseline, include_ef_interaction=include_ef_interaction,
                                       age_sex_interaction=age_sex_interaction, formula=formula, null_formula=null_formula)
-    cohort_options = {"model_variant": MODEL_VARIANT, "include_baseline": options["include_baseline"],
-                      "extra_columns": () if cohort_columns is None else cohort_columns}
+    descriptor = model_descriptor(sex_effect, link_function=link_function)
+    if cohort_options is None:
+        cohort_options = {"model_variant": MODEL_VARIANT, "include_baseline": options["include_baseline"],
+                          "extra_columns": () if cohort_columns is None else cohort_columns}
+    elif (not isinstance(cohort_options, dict)
+          or set(cohort_options) != {"model_variant", "include_baseline", "extra_columns"}
+          or cohort_options.get("model_variant") != MODEL_VARIANT):
+        raise ValueError("cohort_options must specify the saved shared baseline_dose cohort and its covariates")
+    else:
+        cohort_options = dict(cohort_options)
+        if cohort_columns is not None and set(cohort_columns) != set(cohort_options["extra_columns"]):
+            raise ValueError("cohort_columns disagree with the saved shared cohort_options")
     shared = canonical_cohort(cohort, **cohort_options)
     if len(shared) != len(cohort):
         raise ValueError("HCP AIC cohort must contain exactly one row per treatment series")
@@ -150,8 +207,10 @@ def compare_hcp_models(feature_status: pd.DataFrame, null_status: dict, *,
     digest = cohort_sha256(shared, **cohort_options)
     supplied_full_spec = full_spec
     full_spec = _model_spec(sex_effect, null=False, levels=levels, options=options, supplied=full_spec,
+                            link_function=link_function,
                             require_counts=feature_data is None)
-    null_spec = _model_spec(sex_effect, null=True, levels=levels, options=options, supplied=null_spec, data=shared)
+    null_spec = _model_spec(sex_effect, null=True, levels=levels, options=options, supplied=null_spec, data=shared,
+                            link_function=link_function)
     if feature_data is not None and not callable(feature_data):
         raise ValueError("HCP AIC feature_data must be a callable accepting a feature ID")
     if not isinstance(feature_status, pd.DataFrame) or feature_status.empty:
@@ -183,6 +242,7 @@ def compare_hcp_models(feature_status: pd.DataFrame, null_status: dict, *,
                  is_null: bool, models_nested=None) -> dict:
         result = row.to_dict()
         result.update(
+            **descriptor,
             is_null=is_null, n_parameters=spec["n_parameters"],
             n_fixed_effects=spec["n_fixed_effects"], sex_effect_choice=sex_effect,
             cohort_sha256=digest, **{name: spec[name] for name in FORMULA_OPTIONS},
@@ -207,7 +267,7 @@ def compare_hcp_models(feature_status: pd.DataFrame, null_status: dict, *,
                     raise ValueError("HCP AIC feature_data differs from the shared clinical cohort")
                 try:
                     spec = _model_spec(sex_effect, null=False, levels=levels, options=options,
-                                       supplied=supplied_full_spec, data=raw)
+                                       supplied=supplied_full_spec, data=raw, link_function=link_function)
                 except ValueError as error:
                     if (supplied_full_spec is not None or row.get("status") != "failed"
                             or _boolean(row.get("converged")) is True):
@@ -264,12 +324,14 @@ def compare_hcp_models(feature_status: pd.DataFrame, null_status: dict, *,
 def save_hcp_aic_plots(comparison: pd.DataFrame, output_dir, *, sex_effect: str,
                        include_baseline: bool = True, include_ef_interaction: bool = True,
                        age_sex_interaction: bool = False, formula=None, null_formula=None,
-                       full_spec=None, null_spec=None) -> list[str]:
+                       full_spec=None, null_spec=None, link_function="identity") -> list[str]:
     """Save the top 20 eligible ROI-versus-null AIC differences per configuration."""
     options = resolve_formula_options(include_baseline=include_baseline, include_ef_interaction=include_ef_interaction,
                                       age_sex_interaction=age_sex_interaction, formula=formula, null_formula=null_formula)
-    full_spec = _model_spec(sex_effect, null=False, levels=None, options=options, supplied=full_spec, require_counts=False)
-    null_spec = _model_spec(sex_effect, null=True, levels=None, options=options, supplied=null_spec, require_counts=False)
+    full_spec = _model_spec(sex_effect, null=False, levels=None, options=options, supplied=full_spec,
+                            link_function=link_function, require_counts=False)
+    null_spec = _model_spec(sex_effect, null=True, levels=None, options=options, supplied=null_spec,
+                            link_function=link_function, require_counts=False)
     required = {*CONFIGURATION_COLUMNS, "feature_id", "is_null", "aic_eligible",
                 "aic_provisional", "null_aic_eligible", "delta_aic_vs_null", "sex_effect_choice"}
     missing = required - set(comparison)
@@ -282,9 +344,9 @@ def save_hcp_aic_plots(comparison: pd.DataFrame, output_dir, *, sex_effect: str,
         for name in FORMULA_OPTIONS:
             if name in row and pd.notna(row[name]) and _boolean(row[name]) != spec[name]:
                 raise ValueError(f"HCP AIC plot {name} differs from the requested model specification")
-        for name in ("model_id", "fixed_formula", "formula"):
+        for name in ("model_id", "fixed_formula", "formula", *MODEL_FIELDS):
             expected = spec["fixed_formula"] if name == "formula" else spec[name]
-            if name in row and pd.notna(row[name]) and row[name] != expected:
+            if name in row and pd.notna(row[name]) and str(row[name]) != str(expected):
                 raise ValueError(f"HCP AIC plot {name} differs from the requested model specification")
     import matplotlib
     matplotlib.use("Agg")
@@ -293,8 +355,13 @@ def save_hcp_aic_plots(comparison: pd.DataFrame, output_dir, *, sex_effect: str,
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)
     paths = []
-    for values, group in comparison.groupby(CONFIGURATION_COLUMNS, sort=True, dropna=False):
-        context = " | ".join(f"{key}={value}" for key, value in zip(CONFIGURATION_COLUMNS, values, strict=True))
+    plot_groups = list(CONFIGURATION_COLUMNS)
+    if ("cohort_sha256" in comparison
+            and comparison.groupby(CONFIGURATION_COLUMNS, dropna=False).cohort_sha256.nunique().gt(1).any()):
+        # Models on different observed-course subsets cannot share AIC ranks.
+        plot_groups.append("cohort_sha256")
+    for values, group in comparison.groupby(plot_groups, sort=True, dropna=False):
+        context = " | ".join(f"{key}={value}" for key, value in zip(plot_groups, values, strict=True))
         stem = re.sub(r"[^A-Za-z0-9_.-]", "_", "__".join(map(str, values)))[:140]
         digest = hashlib.sha256(context.encode()).hexdigest()[:10]
         path = destination / f"aic_top20_sex_{sex_effect}__{stem}__{digest}.png"
@@ -323,7 +390,7 @@ def save_hcp_aic_plots(comparison: pd.DataFrame, output_dir, *, sex_effect: str,
                               transform=axis.transAxes, fontsize=8)
             axis.axvline(0, color="#333333", linewidth=0.8)
             axis.set_xlabel("AIC(ROI model) − AIC(null model); negative favors ROI")
-            axis.set_title(f"HCP ROI models: top 20 AIC comparisons | sex={sex_effect}\n{context}", fontsize=9)
+            axis.set_title(f"HCP ROI models: top 20 AIC comparisons | sex={sex_effect} | Gaussian/{link_function}\n{context}", fontsize=9)
             axis.grid(axis="x", alpha=0.2)
             figure.tight_layout()
             figure.savefig(path, dpi=140)

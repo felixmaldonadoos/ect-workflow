@@ -33,5 +33,5 @@ where = ["src"]
 simnibs_parcel_analysis = ["report_template.html"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "cli/postprocessing/cabnp/tests"]
 pythonpath = ["src", "cli", "runners/analysis/legacy", "tests"]

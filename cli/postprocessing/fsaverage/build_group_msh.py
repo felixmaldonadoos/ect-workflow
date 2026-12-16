@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compute fsaverage E-field population mean and SD across acute courses."""
+"""Write pooled fsaverage mean/SD maps as configuration fields in one mesh."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
         "--master-path", required=True, type=Path,
-        help="Clinical master CSV with one selected fsaverage mesh per course/configuration.",
+        help="Clinical master CSV with one selected fsaverage mesh per course/configuration; datasets are pooled.",
     )
     parser.add_argument(
         "--results-root", type=Path,
@@ -41,10 +41,11 @@ def parse_args(argv=None):
 
 def _print_summary(prepared):
     columns = [
-        "group_id", "asf", "dataset_root", "model_type_dir", "step", "threshold",
+        "group_id", "asf", "model_type_dir", "step", "threshold", "source_dataset_roots",
         "n_courses", "n_patients", "n_unique_meshes",
     ]
     print(f"Clinical master: {prepared.source_path}", flush=True)
+    print("Dataset mode: pooled; grouping: asf × model_type_dir × step × threshold.", flush=True)
     print(prepared.summary[columns].to_string(index=False), flush=True)
     n_courses = len(prepared.courses[["person_id", "series_num"]].drop_duplicates())
     print(
@@ -53,7 +54,12 @@ def _print_summary(prepared):
         f"distinct fsaverage mesh paths: {prepared.courses['full_file_path'].nunique()}",
         flush=True,
     )
-    print("Weighting: one contribution per acute course; population SD uses N (ddof=0).", flush=True)
+    print("Weighting: one contribution per acute course across datasets; population SD uses N (ddof=0).", flush=True)
+    print(
+        f"Output: {prepared.summary['mesh_path'].iloc[0]} with "
+        f"{2 * len(prepared.summary)} configuration fields (mean and SD per combination).",
+        flush=True,
+    )
 
 
 def main(argv=None):

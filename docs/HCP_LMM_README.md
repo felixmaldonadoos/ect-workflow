@@ -6,6 +6,56 @@ Each treatment course is an independent observation. Patient IDs
 remain observation keys and provenance; these models contain no patient effects
 or adjustment for repeated courses from the same person.
 
+## Gaussian identity and log links
+
+Preparation accepts `--link-function identity|log`; omission preserves the
+existing Gaussian/identity OLS and MixedLM implementations. Both fixed and
+random sex treatments support Gaussian/log through the Python/SciPy backend.
+The fixed formulas, Patsy terms, source rows, and unscaled predictors stay the
+same. Formula experiment JSON accepts shared `link_function` and an optional
+per-experiment override. Optional `atlas` identifies standalone report inputs.
+
+With log, the conditional mean is `exp(X beta + b_sex)`; fixed-sex models have
+no random intercept. This is not regression on `log(cgi_change)`. Genuine zeros
+and negative observations remain in the fit. Gaussian residual variability is
+constant on the response scale. The mean must be positive, so the log model
+cannot express an expected worsening or exactly zero expected change.
+
+CGI start/end are bounded 1–7 scores. At baseline `s`, the change score lies in
+`[s-7, s-1]`, with an overall range of -6–6. The Gaussian models are working
+approximations to this bounded score. Log fitted-mean diagnostics flag bound
+violations without clipping. Random-model diagnostic means average `exp(b)`
+over the fitted posterior for each observed sex category; they are not
+`exp(E[b])` or population-marginal effects.
+
+Log fits use ML with all Gaussian constants, analytic scores and observed
+information, and deterministic multistart L-BFGS-B. Mixed likelihoods integrate
+each independent sex intercept using serial adaptive quadrature split across
+all posterior modes. Final likelihood and score evaluations use tighter
+integration tolerances. Coefficient inference is asymptotic normal Wald on
+the log-mean scale and includes nuisance variances in the covariance calculation.
+Fixed fits use nonlinear least-squares starts and observed-information Newton
+polishing after L-BFGS-B to meet the saved score tolerance. Backend version 2
+also constructs and polishes an exact-zero-variance candidate for random
+models using their own fixed design. Its complete score must satisfy the
+boundary variance condition; interior starts remain available and candidates
+are compared using tightly evaluated likelihoods. Raw optimizer success,
+validated convergence, and polishing diagnostics are saved separately. Numerically
+unidentified or escaping means fail a `1e-10` information-conditioning gate;
+the historical identity diagnostics are unchanged.
+
+Sex variance at or below `1e-8` is flagged as a boundary. Such a random fit can
+retain verified likelihood and provisional AIC, while coefficient Wald
+inference remains unavailable. Numerical integration, stationarity, escaping
+parameters, and covariance failures remain visible separately. Nominal AIC
+counts are fixed coefficients plus residual variance, and additionally sex
+variance for random models. Cross-link AIC rankings are not generated.
+
+Use the [multi-master runner](../runners/analysis/lmm_cgi_change_qoi/README.md)
+with `LINK_FUNCTIONS="identity log"` for a comparison batch. Its `analyses.tsv`
+registry identifies variants without duplicating the source-master registry.
+The existing HTML/CSV/PDF report command reads both links from that batch.
+
 ## Build a 360-parcel clinical master
 
 Use the standalone preparation launcher with an existing fsaverage mesh query
@@ -59,6 +109,14 @@ file. The preparation launcher stops after producing the master and its reports;
 model preparation and fitting use the commands below.
 
 ## Run multiple formulas
+
+For one Slurm job across a shared master registry, use
+[`run_lmm_multiple.sh`](../runners/analysis/lmm_cgi_change_qoi/run_lmm_multiple.sh).
+It reads the existing experiment JSON and runs each named formula for every
+registered atlas/statistic master, with one bounded outer pool and one
+report-compatible batch. See the [multi-formula usage](../runners/analysis/lmm_cgi_change_qoi/README.md#multiple-formulas-in-one-job)
+for dry-run, link selection, per-experiment sex settings, and provenance.
+The experiment driver below remains available for separate staged jobs.
 
 Use `cli/hcp/formula_experiments.py` to describe several full/null formula pairs
 in JSON and produce one independently named run per experiment. The checked-in
@@ -114,10 +172,28 @@ for example:
 `cgi_baseline` aliases the saved `cgi_start` column. `age * C(sex)` expands to
 age, categorical sex, and their interaction. Formula strings describe the
 fixed part exactly; the core normalizes equivalent syntax for model identities.
-`sex_effect="fixed"` selects Gaussian OLS. `"random"` adds the existing sex
+With the default identity link, `sex_effect="fixed"` selects Gaussian OLS.
+With log, it selects Gaussian/log ML. `"random"` adds the existing sex
 variance component to the supplied fixed part. Patient effects are excluded.
 Both formula strings must be supplied together. A shared null cannot contain
 the parcel variables `E` or `E_x_ef_sf`.
+
+The main `cli/postprocessing/lmm.py` interface and staged preparation also
+accept `--fixed-formula`/`--fixed-null-formula` and
+`--random-formula`/`--random-null-formula`. Each selected sex treatment uses its
+own complete pair, otherwise the shared pair, otherwise the preset. Exact
+resolved options are saved in `formula_options_by_sex`; the legacy shared
+`formula_options` remains readable. Preparation retains the same treatment
+courses across sex models and validates the union of required clinical
+covariates without adding those covariates to another model's formula.
+
+For random sex, validation rejects a fixed design that already spans every
+sex-category intercept. An intercept plus `C(sex)`, `age*C(sex)`, or a complete
+set of sex dummies conflicts with the random-sex intercept specification.
+The ordinary fixed intercept alone is valid. The random age-sex interaction
+preset is rejected; an explicit sex-specific slope formula can be supplied
+when its actual design passes the guard. Fixed-sex interaction models remain
+supported. Formula metadata from historical runs is still readable.
 
 The top-level JSON provides `master_path`, `field_name`, `all_datasets: true`,
 and `experiments`. Relative master paths resolve beside the JSON file. Optional
@@ -205,6 +281,32 @@ Full and null models use the same course cohort and maximum likelihood for AIC.
 Only the two E-related terms are removed from the null. The random-sex model
 has two observed sex groups; variance estimates can lie at the boundary and
 must be interpreted using the exported diagnostics.
+
+Optional `--model-comparison auto` compares each fitted ROI with its matching
+saved null on the identical course rows. Gaussian/identity with fixed sex uses
+a partial F-test when the null design is a strict subspace of the full design,
+or directional Davidson–MacKinnon J-tests when neither design contains the
+other. The design matrices determine this relationship, rather than formula
+text. Equivalent designs, reverse nesting, failed comparison checks, log links,
+and random sex have explicit unavailable results. All four model variants are
+still fitted when requested. The default `none` leaves comparisons disabled.
+
+F uses the reduction in residual sum of squares divided by the number of added
+independent columns, relative to `RSS_full / (n - rank_full)`. Existing ML
+variance and normal-Wald coefficient inference are unchanged. Each J direction
+adds the alternative model's fitted predictions to the maintained design and
+tests that added coefficient with the auxiliary regression's residual degrees
+of freedom. `full_into_null` tests the maintained null; `null_into_full` tests
+the maintained full. Both or neither may reject. These classical OLS tests
+assume independent, homoscedastic observations; the pipeline still has no
+patient random effect. The J-test has asymptotic justification; its exported
+p-values use the auxiliary regression's Student-t calculation.
+
+Enabled runs save `model_comparisons.csv`, additive `comparison_*` fit-status
+columns, and comparison artifact hashes in worker receipts. Comparison settings
+are separate from model/cohort identity, coefficient inference, and AIC. The
+two hard-coded submission wrappers and interpretation are documented in the
+[runner guide](../runners/analysis/lmm_cgi_change_qoi/README.md#fullnull-hypothesis-comparisons).
 
 Explicit formula pairs replace this preset. As an optional shorthand, an
 experiment without `formula` and `null_formula` may set `include_baseline`

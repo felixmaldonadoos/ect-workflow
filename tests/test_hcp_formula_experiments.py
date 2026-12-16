@@ -177,6 +177,29 @@ def test_default_mode_is_preview_and_execution_modes_are_exclusive():
                            "--prepare-only", "--submit"])
 
 
+def test_link_defaults_inheritance_and_experiment_override_reach_commands(config):
+    defaults = plan(config)
+    assert all(item["link_function"] == "identity" for item in defaults["experiments"])
+    config.update(link_function="log", atlas="hcp_parcel")
+    config["experiments"][1]["link_function"] = "identity"
+    result = plan(config)
+    assert [item["link_function"] for item in result["experiments"]] == ["log", "identity"]
+    for item in result["experiments"]:
+        command = item["command"]
+        assert command[command.index("--link-function") + 1] == item["link_function"]
+        assert command[command.index("--atlas") + 1] == "hcp_parcel"
+        for pair in item["model_specifications"].values():
+            assert pair["full"]["link_function"] == pair["null"]["link_function"] == item["link_function"]
+
+
+@pytest.mark.parametrize("where", ["shared", "experiment"])
+def test_invalid_link_is_rejected_before_output(config, where):
+    target = config if where == "shared" else config["experiments"][0]
+    target["link_function"] = "logit"
+    with pytest.raises(ValueError, match="link_function"):
+        plan(config)
+
+
 def test_main_uses_only_mocked_preflights_by_default(config, tmp_path, monkeypatch, capsys):
     source = tmp_path / "config.json"
     source.write_text(json.dumps(config))
