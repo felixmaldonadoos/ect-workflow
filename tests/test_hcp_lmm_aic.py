@@ -12,7 +12,7 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from series_models.hcp_aic import compare_hcp_models, save_hcp_aic_plots
+from series_models.hcp_aic import compare_hcp_models, save_hcp_aic_plots, unavailable_hcp_comparisons
 from series_models.cohort import cohort_sha256
 from series_models.model_spec import get_model_spec
 
@@ -90,6 +90,34 @@ class TestHCPAIC(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cohort_sha256"):
             self.compare("random", features=features, null=null, cohort=data,
                          feature_data=lambda _: data, **options)
+
+    def test_reference_identity_must_match_without_relabeling_legacy_nulls(self):
+        features = candidates("fixed").assign(null_reference_id="ref_expected")
+        null = {**fit_status("fixed", null=True, likelihood=-20), "null_reference_id": "ref_other"}
+        with self.assertRaisesRegex(ValueError, "null_reference_id differ"):
+            self.compare(features=features, null=null)
+        null["null_reference_id"] = "ref_expected"
+        table = self.compare(features=features, null=null)
+        self.assertTrue(table.null_reference_id.eq("ref_expected").all())
+        features.loc[1, "null_reference_id"] = "ref_other"
+        with self.assertRaisesRegex(ValueError, "null_reference_id differ"):
+            self.compare(features=features, null=null)
+        with self.assertRaisesRegex(ValueError, "null_reference_id differ"):
+            self.compare(features=candidates("fixed"), null=null)
+        # Existing statuses with no reference IDs retain the original path.
+        self.assertEqual(len(self.compare()), 3)
+
+    def test_unavailable_reference_identity_cannot_be_overwritten(self):
+        digest = cohort_sha256(clinical_cohort(), model_variant="baseline_dose")
+        features = candidates("fixed").assign(cohort_sha256=digest, null_reference_id="ref_expected")
+        null = {**fit_status("fixed", null=True), "null_reference_id": "ref_other"}
+        with self.assertRaisesRegex(ValueError, "null_reference_id differ"):
+            unavailable_hcp_comparisons(features, null, sex_effect="fixed", reason="unavailable",
+                                        cohort_digest=digest, n_observations=12)
+        null["null_reference_id"] = "ref_expected"
+        table = unavailable_hcp_comparisons(features, null, sex_effect="fixed", reason="unavailable",
+                                            cohort_digest=digest, n_observations=12)
+        self.assertTrue(table.null_reference_id.eq("ref_expected").all())
 
     def test_parameter_counts_deltas_weights_and_configuration_null_references(self):
         for choice in ("fixed", "random"):

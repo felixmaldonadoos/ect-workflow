@@ -687,8 +687,11 @@ def test_comparison_sidecars_preserve_all_sex_and_link_models(tmp_path, monkeypa
         assert fixed.comparison_status == "ok" and fixed.comparison_method == "partial_f"
         assert fixed.comparison_f_df_num == 2
         assert 0 <= fixed.comparison_f_p_value <= 1
+        assert fixed.comparison_cohens_f_squared == pytest.approx(
+            fixed.comparison_f_statistic * fixed.comparison_f_df_num / fixed.comparison_f_df_den)
     unavailable = compared.loc[compared.sex_effect_choice.eq("random")] if link == "identity" else compared
     assert unavailable.comparison_status.eq("unavailable").all()
+    assert unavailable.comparison_cohens_f_squared.isna().all()
     assert (root / "aic/comparisons.csv").is_file()
 
 
@@ -707,6 +710,7 @@ def test_nonnested_comparison_saves_both_j_directions(tmp_path, monkeypatch):
     assert row.comparison_j_full_into_null_status == row.comparison_j_null_into_full_status == "ok"
     assert 0 <= row.comparison_j_full_into_null_p_value <= 1
     assert 0 <= row.comparison_j_null_into_full_p_value <= 1
+    assert pd.isna(row.comparison_cohens_f_squared)
     assert summary["model_comparisons"]["method_counts"] == {"davidson_mackinnon_j": 1}
 
 
@@ -725,6 +729,7 @@ def test_failed_fits_keep_comparison_rows_and_original_fit_errors(tmp_path, monk
     assert statuses.error.str.contains("Rank-deficient").all()
     assert len(compared) == 2
     assert compared.comparison_status.isin(["unavailable", "failed"]).all()
+    assert compared.comparison_cohens_f_squared.isna().all()
     assert summary["model_comparisons"]["available"] == 0
 
 

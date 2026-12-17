@@ -449,6 +449,8 @@ def _canonical(raw, registry, manifest, kind):
     result.update({key: raw.get(f"feature_{key}") or raw.get(key) or "" for key in FEATURE_FIELDS})
     result.update({key: number(raw.get(key)) for key in MISSING_COUNTS})
     result.update({key: raw.get(key) or "" for key in COHORT_FIELDS})
+    if kind == "lmm" and raw.get("null_reference_id"):
+        result["null_reference_id"] = raw["null_reference_id"]
     return result
 
 
@@ -554,6 +556,12 @@ def _load_lmm(reader, root):
             full_fits.append({**raw, **{key: value for key, value in record.items() if key != "terms"}})
             view.append(record)
         _describe_source(provenance, list(by_key.values()))
+        by_reference, reference_configs = {}, set()
+        for record in by_key.values():
+            if record.get("null_reference_id"):
+                configuration = (record["sex_effect_choice"], record["configuration_id"])
+                reference_configs.add(configuration)
+                by_reference.setdefault((*configuration, record["null_reference_id"]), record)
         coef_path = folder / "coefficients.csv"
         if coef_path.is_file():
             coefs = reader.csv(coef_path, allow_blank=True, required_columns=(*FIT_KEY, "term"))
@@ -562,6 +570,8 @@ def _load_lmm(reader, root):
                 fit = by_key.get(_key(raw, FIT_KEY))
                 if fit is None:
                     raise ValueError(f"Coefficient has no matching LMM fit: {coef_path} row {line}")
+                if (raw.get("null_reference_id") or fit.get("null_reference_id")) and raw.get("null_reference_id") != fit.get("null_reference_id"):
+                    raise ValueError(f"Coefficient null reference differs from its feature fit: {coef_path} row {line}")
                 model_metadata = _model_metadata(raw, registry, manifest, fit=fit)
                 formula_metadata = _formula_metadata(raw, registry, manifest, fit=fit)
                 normalization_metadata = _normalization_metadata(raw, registry, manifest, fit=fit)
@@ -587,16 +597,25 @@ def _load_lmm(reader, root):
             _unique([row for row in aic_rows if boolean(row.get("is_null")) is not True],
                     (*FIT_KEY, "is_null"), f"LMM AIC row in {aic_path}")
             _unique([row for row in aic_rows if boolean(row.get("is_null")) is True],
-                    (*FIT_KEY, "is_null", "cohort_sha256"), f"LMM AIC null row in {aic_path}")
+                    (*FIT_KEY, "is_null", "cohort_sha256", "null_reference_id"), f"LMM AIC null row in {aic_path}")
             for line, raw in enumerate(aic_rows, 2):
                 is_null = boolean(raw.get("is_null")) is True
                 fit = by_key.get(_key(raw, FIT_KEY))
-                reference = fit if not is_null else next((
-                    row for row in by_key.values()
-                    if row["sex_effect_choice"] == raw.get("sex_effect_choice")
-                    and row["configuration_id"] == raw.get("configuration_id")
-                    and (not raw.get("cohort_sha256") or row["cohort_sha256"] == raw["cohort_sha256"])
-                ), None)
+                reference = fit
+                if is_null:
+                    configuration = (raw.get("sex_effect_choice"), raw.get("configuration_id"))
+                    reference_required = raw.get("null_reference_id") or configuration in reference_configs
+                    if reference_required:
+                        reference = by_reference.get((*configuration, raw.get("null_reference_id")))
+                        if reference is not None and raw.get("cohort_sha256") and reference["cohort_sha256"] != raw["cohort_sha256"]:
+                            reference = None
+                        if reference is None:
+                            raise ValueError(f"AIC null reference has no matching feature fit: {aic_path} row {line}")
+                    else:
+                        reference = next((row for row in by_key.values()
+                                          if row["sex_effect_choice"] == configuration[0]
+                                          and row["configuration_id"] == configuration[1]
+                                          and (not raw.get("cohort_sha256") or row["cohort_sha256"] == raw["cohort_sha256"])), None)
                 model_metadata = _model_metadata(raw, registry, manifest, fit=reference, null=is_null)
                 formula_metadata = _formula_metadata(raw, registry, manifest, fit=reference, null=is_null)
                 normalization_metadata = _normalization_metadata(
@@ -610,6 +629,8 @@ def _load_lmm(reader, root):
                     raise ValueError(f"AIC candidate has no matching fit: {aic_path} row {line}")
                 if raw.get("cohort_sha256") and fit["cohort_sha256"] and raw["cohort_sha256"] != fit["cohort_sha256"]:
                     raise ValueError(f"AIC candidate cohort differs from its feature fit: {aic_path} row {line}")
+                if (raw.get("null_reference_id") or fit.get("null_reference_id")) and raw.get("null_reference_id") != fit.get("null_reference_id"):
+                    raise ValueError(f"AIC candidate null reference differs from its feature fit: {aic_path} row {line}")
                 for key in ("aic_eligible", "aic_provisional", "aic_comparison_available"):
                     fit[key] = boolean(raw.get(key))
                 fit["delta_aic_vs_null"] = number(raw.get("delta_aic_vs_null"))

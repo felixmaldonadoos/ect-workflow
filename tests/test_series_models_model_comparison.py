@@ -44,6 +44,10 @@ def assert_schema(record):
     assert record["comparison_requested_method"] == "auto"
     assert record["comparison_full_model_id"] == "full_model"
     assert record["comparison_null_model_id"] == "null_model"
+    if record["comparison_status"] == "ok" and record["comparison_method"] == "partial_f":
+        assert np.isfinite(record["comparison_cohens_f_squared"])
+    else:
+        assert np.isnan(record["comparison_cohens_f_squared"])
 
 
 def test_nested_partial_f_matches_independent_ols_comparison_and_unbiased_denominator():
@@ -257,3 +261,115 @@ def test_comparison_does_not_mutate_statuses_or_observations():
     compare_model_pair(frame, **kwargs)
     pd.testing.assert_frame_equal(frame, original)
     assert kwargs == saved
+
+
+def test_strict_partial_f_and_partial_r_squared_match_independent_reference():
+    frame = observations()
+    kwargs, full, null = pair(frame, "cgi_change ~ x + z + w", "cgi_change ~ x")
+    result = compare_model_pair(frame, **kwargs, method="partial_f")
+    reference_f, reference_p, reference_df = full.compare_f_test(null)
+    assert result["comparison_requested_method"] == "partial_f"
+    assert result["comparison_status"] == "ok"
+    assert result["comparison_method"] == "partial_f"
+    assert result["comparison_f_statistic"] == pytest.approx(reference_f, rel=1e-10)
+    assert result["comparison_f_p_value"] == pytest.approx(reference_p, rel=1e-10)
+    assert result["comparison_f_df_num"] == reference_df
+    assert result["comparison_f_df_den"] == full.df_resid
+    partial = (null.ssr - full.ssr) / null.ssr
+    assert result["comparison_partial_r_squared"] == pytest.approx(partial, rel=1e-10)
+    assert result["comparison_partial_r_squared"] == pytest.approx(
+        reference_df * reference_f / (reference_df * reference_f + full.df_resid))
+
+
+@pytest.mark.parametrize("method", ["auto", "partial_f"])
+def test_cohens_f_squared_matches_independent_ols_r_squared_and_f(method):
+    frame = observations()
+    kwargs, full, null = pair(frame, "cgi_change ~ x + z + w", "cgi_change ~ x")
+    result = compare_model_pair(frame, **kwargs, method=method)
+    f_squared = result["comparison_cohens_f_squared"]
+    assert result["comparison_status"] == "ok"
+    assert f_squared == pytest.approx((full.rsquared - null.rsquared) / (1 - full.rsquared), rel=1e-10)
+    assert f_squared == pytest.approx((null.ssr - full.ssr) / full.ssr, rel=1e-10)
+    assert f_squared == pytest.approx(result["comparison_f_statistic"] *
+        result["comparison_f_df_num"] / result["comparison_f_df_den"], rel=1e-10)
+
+
+def test_cohens_f_squared_uses_rss_when_partial_r_squared_rounds_to_one():
+    frame = observations()
+    frame["cgi_change"] = 2 + 3 * frame.x + np.random.default_rng(12).normal(0, 1e-10, len(frame))
+    kwargs, _, _ = pair(frame, "cgi_change ~ x + z", "cgi_change ~ z")
+    result = compare_model_pair(frame, **kwargs, method="partial_f")
+    assert result["comparison_status"] == "ok"
+    assert result["comparison_partial_r_squared"] == 1.0
+    assert np.isfinite(result["comparison_cohens_f_squared"])
+    assert result["comparison_cohens_f_squared"] > 1e15
+
+
+def test_valid_zero_cohens_f_squared_is_preserved():
+    frame = pd.DataFrame({"x": [-1]*4 + [1]*4, "z": [-1,-1,1,1]*2,
+                          "cgi_change": [-1,1]*4})
+    kwargs, _, _ = pair(frame, "cgi_change ~ x + z", "cgi_change ~ x")
+    result = compare_model_pair(frame, **kwargs, method="partial_f")
+    assert result["comparison_status"] == "ok"
+    assert result["comparison_f_statistic"] == 0
+    assert result["comparison_cohens_f_squared"] == 0
+
+
+@pytest.mark.parametrize("formulas", [
+    ("cgi_change ~ x + z", "cgi_change ~ x + w"),
+    ("cgi_change ~ x", "cgi_change ~ x + z"),
+])
+def test_strict_partial_f_rejects_non_nested_references_without_j_fallback(formulas):
+    kwargs, _, _ = pair(observations(), *formulas)
+    result = compare_model_pair(observations(), **kwargs, method="partial_f")
+    assert result["comparison_status"] == "failed"
+    assert result["comparison_reason"] == "partial_f_requires_null_nested_in_full"
+    assert result["comparison_method"] == "partial_f"
+    assert result["comparison_f_statistic"] is None
+    assert result["comparison_partial_r_squared"] is None
+    assert np.isnan(result["comparison_cohens_f_squared"])
+    assert result["comparison_j_full_into_null_statistic"] is None
+    assert result["comparison_j_null_into_full_statistic"] is None
+
+
+def test_strict_partial_f_keeps_zero_placement_degrees_of_freedom_unavailable():
+    frame = observations().assign(placement="BL")
+    kwargs, _, _ = pair(frame, "cgi_change ~ x + z + C(placement)", "cgi_change ~ x + z")
+    result = compare_model_pair(frame, **kwargs, method="partial_f")
+    assert result["comparison_status"] == "unavailable"
+    assert result["comparison_reason"] == "equivalent_model_spaces"
+    assert result["comparison_f_p_value"] is None
+    assert np.isnan(result["comparison_cohens_f_squared"])
+
+
+def test_strict_partial_f_does_not_publish_a_rank_deficient_test():
+    frame = observations().assign(duplicate=lambda data: 2 * data.x)
+    kwargs, _, _ = pair(frame, "cgi_change ~ x + duplicate + z", "cgi_change ~ x")
+    result = compare_model_pair(frame, **kwargs, method="partial_f")
+    assert result["comparison_status"] == "unavailable"
+    assert result["comparison_reason"] == "rank_deficient_full_design"
+    assert result["comparison_f_p_value"] is None
+    assert np.isnan(result["comparison_cohens_f_squared"])
+
+
+def test_strict_partial_f_retains_empty_complete_case_cohort_as_unavailable():
+    frame = observations()
+    kwargs, _, _ = pair(frame, "cgi_change ~ x + z", "cgi_change ~ x")
+    result = compare_model_pair(frame.iloc[:0], **kwargs, method="partial_f")
+    assert result["comparison_status"] == "unavailable"
+    assert result["comparison_reason"] == "no_complete_case_observations"
+    assert result["comparison_n_observations"] == 0
+    assert result["comparison_f_p_value"] is None
+    assert result["comparison_partial_r_squared"] is None
+    assert np.isnan(result["comparison_cohens_f_squared"])
+
+
+@pytest.mark.parametrize("link,sex", [("log", "fixed"), ("identity", "random")])
+def test_strict_partial_f_keeps_unsupported_models_explicitly_unavailable(link, sex):
+    kwargs, _, _ = pair(observations(), "cgi_change ~ x + z", "cgi_change ~ x")
+    kwargs.update(link_function=link, sex_effect=sex)
+    result = compare_model_pair(observations(), **kwargs, method="partial_f")
+    assert result["comparison_status"] == "unavailable"
+    assert result["comparison_reason"] == "unsupported_non_ols_model"
+    assert result["comparison_f_p_value"] is None
+    assert np.isnan(result["comparison_cohens_f_squared"])

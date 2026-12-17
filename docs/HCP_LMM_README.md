@@ -406,6 +406,9 @@ runs require a fresh analysis name.
 
 ## Outputs and checks
 
+For the three-experiment E-field, dosage, placement, and interaction workflow,
+see [Nested F-tests across all atlases](FSCORE_ANALYSIS.md).
+
 The run contains `run.json`, `tasks.json`, `clinical/master.csv`, per-configuration
 clinical CSVs, `null/<sex>/<cohort>/` outputs, and `fits/<sex>/<configuration>/`
 outputs. Finalization writes combined `fit_status.csv`, `coefficients.csv`,

@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__FSCORE_TITLE__</title>
+<style>
+:root{font:15px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#243447;background:#f4f6f8;color-scheme:light}
+*{box-sizing:border-box}body{margin:0}main{max-width:1700px;margin:auto;padding:32px 24px 56px}h1{font-size:clamp(1.7rem,3vw,2.4rem);line-height:1.15;margin:4px 0 12px;letter-spacing:-.035em}h2{font-size:1.05rem;margin:0 0 16px}p{margin:8px 0 16px}.eyebrow{font-size:.78rem;text-transform:uppercase;letter-spacing:.14em;color:#32766e;font-weight:750}.muted{color:#5e6e7c}.small{font-size:.83rem}header{display:flex;justify-content:space-between;align-items:start;gap:24px;margin-bottom:24px}.links{display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end;padding-top:12px}a{color:#236b65}button,a.button{font:inherit;cursor:pointer;color:#23463f;background:white;border:1px solid #c9d4db;border-radius:6px;padding:7px 12px;text-decoration:none;white-space:nowrap}button:hover,a.button:hover{background:#edf5f2}button:disabled{cursor:default;color:#97a1a9;background:#f6f7f8}.panel{border:1px solid #dce3e8;border-radius:10px;background:white;padding:20px;margin:18px 0;box-shadow:0 2px 3px #23313d04}.cards{display:grid;grid-template-columns:repeat(5,1fr);gap:12px}.card{background:white;border:1px solid #dce3e8;border-radius:9px;padding:16px 18px}.card strong{display:block;font-size:1.6rem;font-variant-numeric:tabular-nums}.card span{font-size:.8rem;color:#5e6e7c}.filters{display:grid;grid-template-columns:repeat(4,minmax(160px,1fr));gap:14px}label{display:flex;flex-direction:column;gap:5px;font-size:.82rem;font-weight:600}select,input{font:inherit;color:#243447;border:1px solid #c9d4db;border-radius:5px;background:white;padding:8px;min-width:0;width:100%}input:focus,select:focus,button:focus-visible,a:focus-visible{outline:3px solid #99cabe;outline-offset:2px}.toolbar,.pagination{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}.toolbar{margin-bottom:12px}.toolbar label{display:flex;flex-direction:row;align-items:center;min-width:180px}.toolbar select{width:auto}.table-wrap{overflow:auto;border:1px solid #dce3e8;border-radius:7px;max-height:72vh}table{border-collapse:collapse;width:100%;font-size:.82rem}th,td{text-align:left;padding:10px 12px;border-bottom:1px solid #e8edf0;vertical-align:top}th{position:sticky;top:0;background:#eef3f5;color:#465b6a;white-space:nowrap;font-size:.75rem;z-index:1}tbody tr:hover{background:#f7faf9}td.number{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}th.number{text-align:right}.roi{min-width:190px;max-width:320px}.roi strong{display:block;overflow-wrap:anywhere}.subline{display:block;color:#657582;font-size:.75rem;margin-top:2px}.status{display:inline-block;font-size:.72rem;padding:2px 7px;border-radius:4px;font-weight:650;white-space:nowrap}.ok{color:#216a51;background:#e8f4ed}.skip{color:#7e6337;background:#f7f0de}.failed{color:#914837;background:#f9eae4}.reason{min-width:180px;max-width:310px;overflow-wrap:anywhere}.significant{background:#edf7f1}.pagination{padding-top:14px}.pager-buttons{display:flex;gap:8px}.metadata{display:grid;grid-template-columns:minmax(140px,.3fr) minmax(0,1fr);gap:8px 18px;font-size:.84rem}.metadata dt{color:#60717e;overflow-wrap:anywhere}.metadata dd{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}details summary{font-weight:650;cursor:pointer}details[open] summary{margin-bottom:14px}ul{padding-left:21px;margin:8px 0}li{margin:8px 0}#row-details{border-left:4px solid #367e70}#empty{padding:30px;text-align:center}.noscript{background:#fff1de;padding:16px}footer{margin-top:24px}.source-table{max-height:400px}.source-table td{max-width:480px;overflow-wrap:anywhere}
+@media(max-width:1000px){.filters{grid-template-columns:repeat(3,minmax(150px,1fr))}.cards{grid-template-columns:repeat(3,1fr)}header{display:block}.links{justify-content:flex-start}}
+@media(max-width:650px){main{padding:22px 12px 40px}.panel{padding:14px}.filters{grid-template-columns:repeat(2,minmax(0,1fr))}.cards{grid-template-columns:repeat(2,1fr)}.metadata{grid-template-columns:1fr}.metadata dd{margin-bottom:8px}.toolbar label{min-width:0}.table-wrap{max-height:65vh}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div><div class="eyebrow">ROI model comparisons</div><h1>__FSCORE_TITLE__</h1><p class="muted">Nested F tests for E-field, dosage, electrode placement, and interaction.</p><p id="generated" class="small muted"></p></div>
+<nav class="links" aria-label="Report downloads"><a class="button" href="f_scores.csv" download>All F scores · CSV</a><a class="button" href="overview.csv" download>Overview · CSV</a><a class="button" href="provenance.csv" download>Sources · CSV</a><a class="button" href="manifest.json">Manifest</a></nav>
+</header>
+<noscript><p class="noscript">Enable JavaScript to filter this offline report. All numerical results remain available in the CSV downloads.</p></noscript>
+<section class="cards" aria-label="Report totals">
+<div class="card"><strong id="total-count">—</strong><span>All planned tests</span></div>
+<div class="card"><strong id="available-count">—</strong><span>Available F tests</span></div>
+<div class="card"><strong id="unavailable-count">—</strong><span>Unavailable tests</span></div>
+<div class="card"><strong id="nominal-count">—</strong><span id="nominal-label">Nominal p ≤ cutoff</span></div>
+<div class="card"><strong id="bh-count">—</strong><span id="bh-label">Pooled BH q ≤ cutoff</span></div>
+</section>
+<section class="panel" aria-labelledby="filter-heading">
+<div class="toolbar"><h2 id="filter-heading">Explore the results</h2><button id="reset" type="button">Reset filters</button></div>
+<div class="filters">
+<label>Test block<select id="block-filter"></select></label>
+<label>Age view<select id="age-filter"></select></label>
+<label>Atlas<select id="atlas-filter"></select></label>
+<label>ROI statistic<select id="stat-filter"></select></label>
+<label>Simulation configuration<select id="config-filter"></select></label>
+<label>Global-field normalization<select id="norm-filter"></select></label>
+<label>Availability<select id="status-filter"><option value="">All tests</option value="available">Available</option><option value="unavailable">Unavailable / failed</option><option value="failed">Failed</option></select></label>
+<label>Significance filter<select id="significance-filter"><option value="">All p / q values</option value="q">Pooled BH q ≤ cutoff</option><option value="p">Nominal p ≤ cutoff</option></select></label>
+<label>Filter cutoff<input id="cutoff" type="number" min="0" max="1" step="0.01" value="0.05"></label>
+<label>Find an ROI<input id="search" type="search" placeholder="ROI name or identifier" autocomplete="off"></label>
+</div>
+<p id="fdr-description" class="small muted"></p>
+<p class="small muted">Filters select saved results. The pooled BH q-values stay fixed across every filter selection.</p>
+</section>
+<section class="panel" aria-labelledby="results-heading">
+<div class="toolbar"><div><h2 id="results-heading">F scores</h2><span id="selection-count" class="small muted" aria-live="polite"></span></div><label>Sort by<select id="sort"><option value="q">BH q, then p</option><option value="f">F, descending</option><option value="p">p, ascending</option><option value="r2">Partial R², descending</option><option value="f2">Cohen’s f², descending</option><option value="roi">ROI</option></select></label></div>
+<div class="table-wrap"><table><thead><tr><th>ROI</th><th>Block / age</th><th>Atlas / statistic</th><th>Configuration / field</th><th class="number">F</th><th class="number">p</th><th class="number">Pooled BH q</th><th class="number">df num / den</th><th class="number">Partial R²</th><th class="number">Cohen’s f²</th><th class="number">Courses / people</th><th>Status / reason</th><th>Details</th></tr></thead><tbody id="result-body"></tbody></table><p id="empty" hidden>No tests match the current filters.</p></div>
+<div class="pagination"><label>Rows per page<select id="page-size"><option>25</option><option selected>50</option><option>100</option></select></label><span id="page-summary" class="small muted" aria-live="polite"></span><div class="pager-buttons"><button id="previous" type="button">Previous</button><button id="next" type="button">Next</button></div></div>
+</section>
+<section id="row-details" class="panel" hidden aria-labelledby="detail-heading"><div class="toolbar"><h2 id="detail-heading">Saved full / reduced comparison</h2><button id="close-details" type="button">Close details</button></div><dl id="detail-values" class="metadata"></dl></section>
+<section class="panel"><h2>Methods and interpretation</h2><p class="small">Each test compares the full model with a reduced model on the same observed courses. F measures evidence for the added block; partial R² is the fraction of the reduced model’s residual variation explained by that block. Cohen’s f² is max(0, RSS reduced − RSS full) / RSS full, using saved residual sums of squares. An available F test can have missing f² if that ratio is not finite; missing estimates display as —.</p><ul id="caveats"></ul></section>
+<details id="source-details" class="panel"><summary>Saved analyses and provenance <span id="source-count" class="muted"></span></summary><div id="source-values"></div></details>
+<footer class="small muted">This report works offline. Unavailable estimates remain missing and are retained with their reasons.</footer>
+</main>
+<script type="application/json" id="fscore-data">__FSCORE_DATA__</script>
+<script>
+(function(){
+'use strict';
+const $=id=>document.getElementById(id);
+let data;
+try{data=JSON.parse($('fscore-data').textContent);}catch(error){$('selection-count').textContent='Report data could not be read: '+error.message;return;}
+const rows=data.rows||[],columns=data.columns||[],positions=Object.fromEntries(columns.map((name,index)=>[name,index]));
+const value=(row,name)=>positions[name]===undefined?null:row[positions[name]];
+const text=value=>value===null||value===undefined?'':String(value);
+const number=value=>value===null||value===undefined||value===''||typeof value==='boolean'?null:(Number.isFinite(Number(value))?Number(value):null);
+const count=value=>Number(value||0).toLocaleString('en-US');
+const alpha=number(data.alpha)===null ? 0.05 : Number(data.alpha);
+function format(value,kind){const n=number(value);if(n===null)return '—';if(kind==='count')return count(n);if(kind==='p')return n===0?'0':n<.001?n.toExponential(2):n.toPrecision(3);return n===0?'0':Math.abs(n)>=10000?n.toExponential(2):n.toFixed(3);}
+const labels={efield:'E-field',dosage:'Dosage',electrode_placement:'Electrode placement',interaction:'E × dosage interaction',standard:'Recorded age',binned:'Binned age',raw:'Raw field',normalized:'Global-normalized field'};
+const label=value=>labels[value]||text(value);
+const filters=[['block-filter','comparison_block'],['age-filter','comparison_age_view'],['atlas-filter','atlas'],['stat-filter','roi_statistic'],['norm-filter','global_field_normalization']];
+const sets=Object.fromEntries(filters.map(([,field])=>[field,new Set()]));
+const configurations=[],configurationIds=new Map(),rowConfiguration=new Uint32Array(rows.length);
+const configurationFields=['asf','dataset_root','model_type_dir','step','threshold','field_name'];
+function configurationLabel(row){return ['model_type_dir','step','threshold','asf','dataset_root','field_name'].map(field=>text(value(row,field))).filter(Boolean).join(' · ');}
+for(let i=0;i<rows.length;i++){
+ for(const [,field] of filters){const v=text(value(rows[i],field));if(v)sets[field].add(v);}
+ const key=JSON.stringify(configurationFields.map(field=>text(value(rows[i],field))));
+ if(!configurationIds.has(key)){configurationIds.set(key,configurations.length);configurations.push(configurationLabel(rows[i]));}
+ rowConfiguration[i]=configurationIds.get(key);
+}
+function option(select,key,title){const item=document.createElement('option');item.value=key;item.textContent=title;select.appendChild(item);}
+for(const [id,field] of filters){option($(id),'','All');for(const v of Array.from(sets[field]).sort())option($(id),v,label(v));$(id).value='';}
+option($('config-filter'),'','All configurations');configurations.forEach((title,index)=>option($('config-filter'),String(index),title));
+$('config-filter').value='';$('status-filter').value='';$('significance-filter').value='';$('sort').value='q';$('page-size').value='50';$('search').value='';$('cutoff').value=String(alpha);
+const totals=data.counts||{};
+for(const [id,key] of [['total-count','f_test_rows'],['available-count','available'],['unavailable-count','unavailable'],['nominal-count','nominal_significant'],['bh-count','bh_significant']])$(id).textContent=count(totals[key]);
+$('nominal-label').textContent='Nominal p ≤ '+alpha;$('bh-label').textContent='Pooled BH q ≤ '+alpha;
+$('generated').textContent='Generated '+text(data.generated_at)+' · '+count(totals.experiments)+' experiment batches · '+count(totals.analyses)+' saved analyses';
+$('fdr-description').textContent=text(data.fdr_description);
+for(const caveat of data.caveats||[]){const item=document.createElement('li');item.textContent=text(caveat);$('caveats').appendChild(item);}
+const state={page:0,selected:[],searchTimer:null};
+function cutoff(){const n=number($('cutoff').value);return n!==null&&n>=0&&n<=1?n:alpha;}
+function numericOrder(a,b,field,descending){const x=number(value(rows[a],field)),y=number(value(rows[b],field));if(x===null)return y===null?0:1;if(y===null)return -1;return descending?y-x:x-y;}
+function update(){
+ const active=filters.map(([id,field])=>[field,$(id).value]).filter(([,v])=>v!=='');
+ const config=$('config-filter').value,status=$('status-filter').value,significance=$('significance-filter').value,limit=cutoff(),query=$('search').value.trim().toLowerCase();
+ const selected=[];
+ for(let i=0;i<rows.length;i++){
+  const row=rows[i],available=value(row,'comparison_available')===true;
+  if(active.some(([field,v])=>text(value(row,field))!==v))continue;
+  if(config!==''&&rowConfiguration[i]!==Number(config))continue;
+  if(status==='available'&&!available||status==='unavailable'&&available||status==='failed'&&value(row,'comparison_status')!=='failed')continue;
+  if(significance){const p=number(value(row,significance==='q'?'comparison_q_value':'comparison_f_p_value'));if(!available||p===null||p>limit)continue;}
+  if(query&&!['feature_id','roi_name'].some(field=>text(value(row,field)).toLowerCase().includes(query)))continue;
+  selected.push(i);
+ }
+ const sort=$('sort').value;
+ selected.sort((a,b)=>sort==='roi'?(text(value(rows[a],'roi_name')||value(rows[a],'feature_id')).localeCompare(text(value(rows[b],'roi_name')||value(rows[b],'feature_id')))||a-b):
+  (numericOrder(a,b,sort==='f'?'comparison_f_statistic':sort==='r2'?'comparison_partial_r_squared':sort==='f2'?'comparison_cohens_f_squared':sort==='p'?'comparison_f_p_value':'comparison_q_value',sort==='f'||sort==='r2'||sort==='f2')||numericOrder(a,b,'comparison_f_p_value',false)||a-b));
+ state.selected=selected;state.page=0;render();
+}
+function cell(row,content,classes){const td=document.createElement('td');if(classes)td.className=classes;td.textContent=text(content);row.appendChild(td);return td;}
+function subline(parent,content){const line=document.createElement('span');line.className='subline';line.textContent=text(content);parent.appendChild(line);}
+function render(){
+ const total=state.selected.length,size=Number($('page-size').value)||50,last=Math.max(0,Math.ceil(total/size)-1);state.page=Math.min(state.page,last);
+ const start=state.page*size,end=Math.min(start+size,total),body=$('result-body');body.replaceChildren();
+ for(const index of state.selected.slice(start,end)){
+  const row=rows[index],tr=document.createElement('tr'),available=value(row,'comparison_available')===true;
+  const name=cell(tr,'','roi'),strong=document.createElement('strong');strong.textContent=text(value(row,'roi_name')||value(row,'feature_id'));name.appendChild(strong);subline(name,value(row,'feature_id'));
+  const block=cell(tr,label(value(row,'comparison_block')));subline(block,label(value(row,'comparison_age_view')));
+  const atlas=cell(tr,value(row,'atlas'));subline(atlas,value(row,'roi_statistic'));
+  const config=cell(tr,configurationLabel(row));subline(config,label(value(row,'global_field_normalization')));
+  cell(tr,format(available?value(row,'comparison_f_statistic'):null),'number');
+  cell(tr,format(available?value(row,'comparison_f_p_value'):null,'p'),'number');
+  const q=number(value(row,'comparison_q_value')),qCell=cell(tr,format(available?q:null,'p'),'number');if(available&&q!==null&&q<=alpha)qCell.className+=' significant';
+  cell(tr,format(value(row,'comparison_f_df_num'),'count')+' / '+format(value(row,'comparison_f_df_den'),'count'),'number');
+  cell(tr,format(available?value(row,'comparison_partial_r_squared'):null),'number');
+  cell(tr,format(available?value(row,'comparison_cohens_f_squared'):null),'number');
+  const counts=cell(tr,format(value(row,'n_observations'),'count')+' / '+format(value(row,'n_people'),'count'),'number');subline(counts,'input '+format(value(row,'n_input'),'count')+' · missing '+format(value(row,'n_missing'),'count'));
+  const reason=cell(tr,'','reason'),badge=document.createElement('span');badge.className='status '+(available?'ok':value(row,'comparison_status')==='failed'?'failed':'skip');badge.textContent=available?'Available':value(row,'comparison_status')==='failed'?'Failed':'Unavailable';reason.appendChild(badge);if(!available)subline(reason,value(row,'comparison_reason'));
+  const details=cell(tr,''),button=document.createElement('button');button.type='button';button.textContent='View';button.setAttribute('aria-label','View comparison details for '+text(value(row,'feature_id')));button.addEventListener('click',()=>showDetails(index));details.appendChild(button);body.appendChild(tr);
+ }
+ $('empty').hidden=total!==0;$('selection-count').textContent=count(total)+' of '+count(rows.length)+' tests match the filters';
+ $('page-summary').textContent=total?'Rows '+count(start+1)+'–'+count(end)+' of '+count(total)+' · page '+count(state.page+1)+' / '+count(last+1):'No matching tests';
+ $('previous').disabled=state.page===0;$('next').disabled=state.page>=last;
+}
+function showDetails(index){
+ const row=rows[index],list=$('detail-values');list.replaceChildren();
+ const fields=['feature_id','roi_name','comparison_block','comparison_age_view','atlas','roi_statistic','global_field_normalization','comparison_status','comparison_reason','comparison_full_formula','comparison_null_formula','full_fit_status','full_fit_error','null_fit_status','null_fit_error','n_observations','n_people','n_input','n_missing','n_dropped','comparison_f_statistic','comparison_f_p_value','comparison_q_value','comparison_f_df_num','comparison_f_df_den','comparison_partial_r_squared','comparison_cohens_f_squared','cohort_id','cohort_sha256','null_reference_id','analysis','configuration_id','source_table','source_row'];
+ for(const field of fields){const v=value(row,field),effect=field==='comparison_cohens_f_squared';if(!effect&&(v===null||v===undefined||v===''))continue;const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=effect?'Cohen’s f²':field.replaceAll('_',' ');dd.textContent=effect&&number(v)===null?'—':text(v);list.appendChild(dt);list.appendChild(dd);}
+ $('row-details').hidden=false;$('row-details').scrollIntoView({behavior:'smooth',block:'nearest'});
+}
+for(const [id] of filters)$(id).addEventListener('change',update);
+for(const id of ['config-filter','status-filter','significance-filter','sort'])$(id).addEventListener('change',update);
+$('cutoff').addEventListener('input',update);
+$('search').addEventListener('input',()=>{clearTimeout(state.searchTimer);state.searchTimer=setTimeout(update,180);});
+$('page-size').addEventListener('change',()=>{state.page=0;render();});
+$('previous').addEventListener('click',()=>{if(state.page>0){state.page--;render();}});
+$('next').addEventListener('click',()=>{state.page++;render();});
+$('close-details').addEventListener('click',()=>{$('row-details').hidden=true;});
+$('reset').addEventListener('click',()=>{for(const [id] of filters)$(id).value='';for(const id of ['config-filter','status-filter','significance-filter','search'])$(id).value='';$('sort').value='q';$('page-size').value='50';$('cutoff').value=String(alpha);$('row-details').hidden=true;update();});
+const sources=Array.isArray(data.provenance)?data.provenance:[];$('source-count').textContent='('+count(sources.length)+')';let sourcesRendered=false;
+$('source-details').addEventListener('toggle',()=>{
+ if(!$('source-details').open||sourcesRendered)return;sourcesRendered=true;
+ const wrapper=document.createElement('div'),table=document.createElement('table'),head=document.createElement('thead'),header=document.createElement('tr'),body=document.createElement('tbody');wrapper.className='table-wrap source-table';
+ const fields=['block','age_view','master_family','analysis','global_field_normalization','result_directory','source_master_sha256'];
+ for(const field of fields){const th=document.createElement('th');th.textContent=field.replaceAll('_',' ');header.appendChild(th);}head.appendChild(header);table.appendChild(head);
+ for(const source of sources){const row=document.createElement('tr');for(const field of fields)cell(row,source[field]);body.appendChild(row);}table.appendChild(body);wrapper.appendChild(table);$('source-values').appendChild(wrapper);
+});
+update();
+})();
+</script>
+</body>
+</html>

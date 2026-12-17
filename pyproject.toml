@@ -30,7 +30,7 @@ py-modules = ["analysis_paths", "simnibs_parcel_pca"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-simnibs_parcel_analysis = ["report_template.html"]
+simnibs_parcel_analysis = ["report_template.html", "fscore_report_template.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "cli/postprocessing/cabnp/tests"]

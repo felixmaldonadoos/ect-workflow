@@ -9,7 +9,7 @@ from pathlib import Path
 import tempfile
 
 from analysis_paths import lmm_analysis_name, lmm_run_dir, validate_output_path
-from .model_spec import get_model_spec
+from .model_spec import formula_columns, get_model_spec
 
 
 def run_configuration(sex_effect: str, fit_settings: dict, field_name: str = "magnE_mean", *, prepare_only: bool = False) -> dict:
@@ -27,6 +27,11 @@ def run_configuration(sex_effect: str, fit_settings: dict, field_name: str = "ma
     feature = get_model_spec(sex_effect, **model_options)
     null = get_model_spec(sex_effect, null=True, **model_options)
     if feature["custom_formula"]:
+        if {"E", "E_x_ef_sf"}.intersection(formula_columns(null["fixed_formula"])):
+            raise ValueError(
+                "Generic shared nulls cannot reference E or E_x_ef_sf; "
+                "use the staged HCP workflow for ROI-specific reduced-model references."
+            )
         settings.update(feature["formula_options"])
     # Legacy manifests predate this optional fitter setting. Its default must
     # not change the scientific configuration of existing/default runs.

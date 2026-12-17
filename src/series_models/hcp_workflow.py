@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from collections import Counter
 from datetime import datetime, timezone
 import hashlib
@@ -25,7 +25,7 @@ from .fitting import (
 from .hcp_adapter import MODEL_VARIANT, NORMALIZATION_COLUMNS, feature_frame, load_hcp_inputs
 from .model_spec import (
     RandomSexDesignConflict, get_model_spec, model_descriptor,
-    resolve_formula_options, resolve_formula_options_by_sex,
+    formula_columns, formula_design, resolve_formula_options, resolve_formula_options_by_sex,
 )
 from simnibs_parcel_analysis.roi_statistics import resolve_roi_statistic
 
@@ -211,9 +211,102 @@ def _comparison_settings(args=None, manifest=None):
         if not isinstance(saved, dict):
             raise ValueError("Saved comparison_settings must be a dictionary")
         method = saved.get("method", "none")
-    if not isinstance(method, str) or method not in ("none", "auto"):
-        raise ValueError("model_comparison must be none or auto")
-    return {"method": method}
+    if not isinstance(method, str) or method not in ("none", "auto", "partial_f"):
+        raise ValueError("model_comparison must be none, auto, or partial_f")
+    names = ("comparison_block", "comparison_age_view", "interaction_null_formula")
+    values = ({name: saved.get(name) for name in names} if manifest is not None
+              else {name: getattr(args, name, None) for name in names})
+    if method != "partial_f":
+        if any(value is not None for value in values.values()):
+            raise ValueError("F-test block metadata requires model_comparison=partial_f")
+        return {"method": method}
+    if values["comparison_block"] not in ("efield", "dosage", "electrode_placement"):
+        raise ValueError("partial_f requires comparison_block=efield, dosage, or electrode_placement")
+    if values["comparison_age_view"] not in ("standard", "binned"):
+        raise ValueError("partial_f requires comparison_age_view=standard or binned")
+    if values["interaction_null_formula"] is not None:
+        if values["comparison_block"] != "efield":
+            raise ValueError("interaction_null_formula is supported only in the efield run")
+        from .model_spec import _normalize_formula
+        values["interaction_null_formula"] = _normalize_formula(values["interaction_null_formula"])
+    return {"method": method, **values}
+
+
+def _f_test_blocks(settings):
+    if settings["method"] != "partial_f":
+        return []
+    return [settings["comparison_block"], *(["interaction"] if settings["interaction_null_formula"] else [])]
+
+
+def _reference_options(options, settings, block="primary"):
+    if block == "primary":
+        return options
+    if block != "interaction" or not settings.get("interaction_null_formula"):
+        raise ValueError("Unknown reduced-model comparison block")
+    full = get_model_spec("fixed", model_variant=MODEL_VARIANT, **options)["full_formula"]
+    return resolve_formula_options(formula=full, null_formula=settings["interaction_null_formula"])
+
+
+def _feature_dependent_null(options):
+    formula = get_model_spec("fixed", null=True, model_variant=MODEL_VARIANT, **options)["fixed_formula"]
+    return bool({"E", "E_x_ef_sf"}.intersection(formula_columns(formula)))
+
+
+def _reference_input(data, cohort, options):
+    formula = get_model_spec("fixed", null=True, model_variant=MODEL_VARIANT, **options)["fixed_formula"]
+    predictors = [name for name in formula_columns(formula) if name in {"E", "E_x_ef_sf"}]
+    result = cohort.copy()
+    if predictors:
+        result = result.merge(data[["person_id", "series_num", *predictors]],
+                              on=["person_id", "series_num"], how="left", sort=False, validate="one_to_one")
+    return result
+
+
+def _null_reference(data, cohort, audit, mode, options, model_options, normalization):
+    """Fingerprint actual reduced-model inputs without changing cohort identity."""
+    frame = _reference_input(data, cohort, options)
+    spec = get_model_spec(mode, null=True, model_variant=MODEL_VARIANT, **options, **model_options)
+    columns = list(dict.fromkeys(["person_id", "series_num", "cgi_change",
+                                   *formula_columns(spec["fixed_formula"]),
+                                   *(["sex"] if mode == "random" else [])]))
+    payload = {"version": 1, "model_id": spec["model_id"], "formula": spec["fixed_formula"],
+               "sex_effect": mode, **model_options, "normalization": normalization,
+               "cohort_sha256": audit["cohort_sha256"], "columns": columns,
+               "observations": frame[columns].to_dict("records")}
+    encoded = json.dumps(_safe(payload), sort_keys=True, allow_nan=False).encode()
+    digest = hashlib.sha256(encoded).hexdigest()
+    reference_id = "ref_" + digest
+    record = {"null_reference_id": reference_id, "fingerprint_sha256": digest,
+              "sex_effect": mode, "cohort_id": audit["cohort_id"],
+              "cohort_sha256": audit["cohort_sha256"], "n_observations": len(frame),
+              "formula_options": options, "null_formula": spec["fixed_formula"],
+              "null_model_id": spec["model_id"], "normalization": normalization,
+              "predictor_columns": columns,
+              "input_text_columns": [name for name in frame if (
+                  pd.api.types.is_object_dtype(frame[name]) or pd.api.types.is_string_dtype(frame[name]))],
+              "input_data_sha256": hashlib.sha256(json.dumps(
+                  _safe(frame.to_dict("records")), sort_keys=True, allow_nan=False).encode()).hexdigest(),
+              "path": f"null/{mode}/{reference_id}"}
+    return record, frame
+
+
+def _validate_f_nesting(data, options):
+    if data.empty:
+        return
+    from .model_comparison import _ols, _relation
+    spec = get_model_spec("fixed", model_variant=MODEL_VARIANT, **options)
+    try:
+        full = formula_design(spec["full_formula"], data)
+        null = formula_design(spec["null_formula"], data)
+        y = data.cgi_change.to_numpy(float)
+        full_fit, null_fit = _ols(full.to_numpy(float), y), _ols(null.to_numpy(float), y)
+    except ValueError:
+        # An individual unestimable design remains an explicit unavailable row.
+        return
+    if full_fit.rank != full.shape[1] or null_fit.rank != null.shape[1]:
+        return
+    if _relation(full_fit, null_fit) in ("nonnested", "full_nested_in_null"):
+        raise ValueError("partial_f_requires_null_nested_in_full")
 
 
 def _missing_policy(args=None, manifest=None):
@@ -328,6 +421,9 @@ def build_plan(args):
     model_options = _model_options(args)
     comparison_settings = _comparison_settings(args)
     missing = _missing_policy(args)
+    if comparison_settings["method"] == "partial_f" and (
+            list(options_by_sex) != ["fixed"] or model_options["link_function"] != "identity"):
+        raise ValueError("partial_f requires fixed sex and the identity link")
     atlas = getattr(args, "atlas", None)
     if atlas is not None and (not isinstance(atlas, str)
                               or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", atlas) is None):
@@ -343,6 +439,9 @@ def build_plan(args):
     modes = list(options_by_sex)
     tasks, configurations, cohorts, design_rows = [], [], {}, []
     feature_cohorts = {}
+    use_references = (comparison_settings["method"] == "partial_f"
+                      or any(_feature_dependent_null(value) for value in options_by_sex.values()))
+    null_references, reference_inputs, feature_references = {}, {}, {}
     for number, config in enumerate(prepared.configurations, 1):
         config_id = f"configuration_{number:04d}"
         cohort_id = config.cohort_sha256[:16]
@@ -370,14 +469,15 @@ def build_plan(args):
         for mode in modes:
             mode_options = options_by_sex[mode]
             descriptor = model_descriptor(mode, **model_options)
-            try:
-                validate_null_design(config.cohort, sex_effect=mode, model_variant=MODEL_VARIANT,
-                                     **mode_options, **model_options)
-            except RandomSexDesignConflict:
-                raise
-            except ValueError:
-                if missing == "error":
+            if not use_references:
+                try:
+                    validate_null_design(config.cohort, sex_effect=mode, model_variant=MODEL_VARIANT,
+                                         **mode_options, **model_options)
+                except RandomSexDesignConflict:
                     raise
+                except ValueError:
+                    if missing == "error":
+                        raise
             tasks.append({"task_id": len(tasks), "configuration_id": config_id,
                           "sex_effect": mode, "cohort_id": cohort_id,
                           "missing": missing,
@@ -386,8 +486,34 @@ def build_plan(args):
                           "comparison_settings": dict(comparison_settings),
                           "n_features": len(prepared.features), **descriptor})
             for label, column in prepared.features.items():
-                design, _, sample_audit = _feature_sample(config.frame, label, column,
-                                                         missing=missing, cohort_options=cohort_options)
+                design, subset, sample_audit = _feature_sample(config.frame, label, column,
+                                                              missing=missing, cohort_options=cohort_options)
+                if use_references:
+                    references = {}
+                    kinds = ["primary", *(["interaction"] if comparison_settings.get("interaction_null_formula") else [])]
+                    for kind in kinds:
+                        reduced_options = _reference_options(mode_options, comparison_settings, kind)
+                        if comparison_settings["method"] == "partial_f":
+                            _validate_f_nesting(design, reduced_options)
+                        record, reference_input = _null_reference(
+                            design, subset, sample_audit, mode, reduced_options, model_options, normalization)
+                        try:
+                            validate_null_design(reference_input, sex_effect=mode, model_variant=MODEL_VARIANT,
+                                                 **reduced_options, **model_options)
+                            record.update(design_status="prepared", design_error="")
+                        except RandomSexDesignConflict:
+                            if missing == "error" or not sample_audit["n_missing"]:
+                                raise
+                            record.update(design_status="failed", design_error="Random sex design conflict")
+                        except ValueError as error:
+                            record.update(design_status="failed", design_error=str(error))
+                        reference_id = record["null_reference_id"]
+                        if reference_id in null_references and record != null_references[reference_id]:
+                            raise ValueError("Null reference fingerprint collision")
+                        null_references[reference_id] = record
+                        reference_inputs[reference_id] = reference_input
+                        references[kind] = reference_id
+                    feature_references.setdefault(config_id, {}).setdefault(mode, {})[label] = references
                 try:
                     diagnostics = validate_feature_design(design, sex_effect=mode, model_variant=MODEL_VARIANT,
                                                           **mode_options, **model_options)
@@ -408,7 +534,9 @@ def build_plan(args):
                                         **(sample_audit if missing == "per-feature" else {}), **descriptor})
     if sources != _source_files(args):
         raise ValueError("Inputs changed during preparation")
-    if missing == "error" and any(item.get("formula") for item in options_by_sex.values()) and design_rows and all(row["status"] == "failed" for row in design_rows):
+    if (missing == "error" and comparison_settings["method"] != "partial_f"
+            and any(item.get("formula") for item in options_by_sex.values())
+            and design_rows and all(row["status"] == "failed" for row in design_rows)):
         raise ValueError("Custom formula produced no valid feature designs: " + design_rows[0]["error"])
     variants = {mode: {"full": get_model_spec(mode, model_variant=MODEL_VARIANT, **options_by_sex[mode], **model_options),
                        "null": get_model_spec(mode, null=True, model_variant=MODEL_VARIANT,
@@ -429,6 +557,14 @@ def build_plan(args):
         **normalization,
         "formula_options": options, "formula_options_by_sex": options_by_sex, "cohort_options": cohort_options,
         "comparison_settings": comparison_settings,
+        **({"null_reference_schema_version": 1, "null_references": null_references,
+            "feature_null_references": feature_references} if use_references else {}),
+        **({"comparison_block": comparison_settings["comparison_block"],
+            "comparison_age_view": comparison_settings["comparison_age_view"],
+            "interaction_null_formula": comparison_settings["interaction_null_formula"],
+            "f_test_blocks": _f_test_blocks(comparison_settings),
+            "planned_f_tests": sum(task["n_features"] for task in tasks) * len(_f_test_blocks(comparison_settings))}
+           if comparison_settings["method"] == "partial_f" else {}),
         "missing": missing,
         **({"feature_cohorts": feature_cohorts, "null_cohort_ids": sorted(cohorts)}
            if missing == "per-feature" else {}),
@@ -445,12 +581,12 @@ def build_plan(args):
         "region_labels": prepared.region_labels_provenance,
         "configurations": configurations, "tasks": tasks,
         "planned_feature_fits": sum(task["n_features"] for task in tasks),
-        "planned_null_fits": len(cohorts) * len(modes),
+        "planned_null_fits": len(null_references) if use_references else len(cohorts) * len(modes),
         "prepare_only": args.prepare_only,
         "n_unassigned_courses": len(prepared.unassigned_courses),
         "design_failures": sum(row["status"] == "failed" for row in design_rows),
     }
-    return manifest, prepared, cohorts, pd.DataFrame(design_rows)
+    return manifest, prepared, reference_inputs if use_references else cohorts, pd.DataFrame(design_rows)
 
 
 def preview_plan(args):
@@ -480,39 +616,53 @@ def prepare_run(args):
     model_options = _model_options(manifest=manifest)
     cohort_options = manifest["cohort_options"]
     manifest["null_artifacts_sha256"] = {}
-    for cohort_id, cohort in cohorts.items():
-        for mode in manifest["sex_effects"]:
-            options = _formula_options(manifest=manifest, sex_effect=mode)
-            descriptor = _descriptor(manifest, mode)
-            folder = root / "null" / mode / cohort_id
-            _csv(folder / "model_input.csv", cohort)
-            if args.prepare_only:
-                try:
-                    status = {"status": "prepared", **validate_null_design(
-                        cohort, sex_effect=mode, model_variant=MODEL_VARIANT, **options, **model_options)}
-                except ValueError as error:
-                    if _missing_policy(manifest=manifest) != "per-feature":
-                        raise
-                    status = {"status": "failed", "converged": False, "error": str(error),
-                              **sample_counts(cohort)}
-                coefficients = pd.DataFrame()
-            else:
-                coefficients, status = fit_null(cohort, _settings(mode, manifest=manifest))
-            status.update(**descriptor, sex_effect_choice=mode, cohort_id=cohort_id,
-                          **{name: manifest[name] for name in NORMALIZATION_COLUMNS},
-                          **({"atlas": manifest["atlas"]} if manifest.get("atlas") else {}),
-                          roi_statistic=manifest["roi_statistic"],
-                          cohort_sha256=_sample_cohort_digest(cohort, cohort_options))
-            if not coefficients.empty:
-                coefficients = coefficients.assign(
-                    **descriptor, **{name: manifest[name] for name in NORMALIZATION_COLUMNS},
-                )
-            else:
-                coefficients = _empty_coefficients(("cohort_id", "cohort_sha256", "roi_statistic", "atlas"))
-            _json(folder / "status.json", status)
-            _csv(folder / "coefficients.csv", coefficients)
-            for name in ("model_input.csv", "status.json", "coefficients.csv"):
-                manifest["null_artifacts_sha256"][str((folder / name).relative_to(root))] = _sha(folder / name)
+    if "null_references" in manifest:
+        null_tasks = [(reference_id, frame, manifest["null_references"][reference_id]["sex_effect"])
+                      for reference_id, frame in cohorts.items()]
+    else:
+        null_tasks = [(cohort_id, cohort, mode) for cohort_id, cohort in cohorts.items()
+                      for mode in manifest["sex_effects"]]
+    for reference_id, cohort, mode in null_tasks:
+        reference = manifest.get("null_references", {}).get(reference_id)
+        options = (reference["formula_options"] if reference is not None
+                   else _formula_options(manifest=manifest, sex_effect=mode))
+        descriptor = _descriptor(manifest, mode)
+        folder = root / "null" / mode / reference_id
+        _csv(folder / "model_input.csv", cohort)
+        if args.prepare_only:
+            try:
+                status = {"status": "prepared", **validate_null_design(
+                    cohort, sex_effect=mode, model_variant=MODEL_VARIANT, **options, **model_options)}
+            except ValueError as error:
+                if reference is None and _missing_policy(manifest=manifest) != "per-feature":
+                    raise
+                status = {"status": "failed", "converged": False, "error": str(error), **sample_counts(cohort)}
+            coefficients = pd.DataFrame()
+        else:
+            settings = _settings(mode, manifest=manifest)
+            if reference is not None:
+                settings = replace(settings, **options)
+            coefficients, status = fit_null(cohort, settings)
+        status.update(**descriptor, sex_effect_choice=mode,
+                      cohort_id=reference["cohort_id"] if reference is not None else reference_id,
+                      **{name: manifest[name] for name in NORMALIZATION_COLUMNS},
+                      **({"atlas": manifest["atlas"]} if manifest.get("atlas") else {}),
+                      roi_statistic=manifest["roi_statistic"],
+                      cohort_sha256=_sample_cohort_digest(cohort, cohort_options))
+        if reference is not None:
+            status.update(null_reference_id=reference_id, reference_input_sha256=reference["input_data_sha256"])
+        if not coefficients.empty:
+            coefficients = coefficients.assign(**descriptor, **{name: manifest[name] for name in NORMALIZATION_COLUMNS})
+        else:
+            coefficients = _empty_coefficients(("cohort_id", "cohort_sha256", "roi_statistic", "atlas"))
+        if reference is not None:
+            coefficients = coefficients.assign(null_reference_id=reference_id,
+                                                 cohort_id=reference["cohort_id"],
+                                                 cohort_sha256=reference["cohort_sha256"])
+        _json(folder / "status.json", status)
+        _csv(folder / "coefficients.csv", coefficients)
+        for name in ("model_input.csv", "status.json", "coefficients.csv"):
+            manifest["null_artifacts_sha256"][str((folder / name).relative_to(root))] = _sha(folder / name)
     _snapshot_runtime(root, manifest)
     _validate_sources(manifest)
     _json(root / "run.json", manifest)
@@ -526,7 +676,19 @@ def _load_run(analysis_name):
         raise ValueError("Unsupported HCP run manifest")
     if manifest["prepare_only"]:
         raise ValueError("Preparation-only runs cannot be fitted or finalized; use a fresh analysis name")
-    _comparison_settings(manifest=manifest)
+    comparison_settings = _comparison_settings(manifest=manifest)
+    if comparison_settings["method"] == "partial_f":
+        if manifest["sex_effects"] != ["fixed"] or manifest.get("link_function", "identity") != "identity":
+            raise ValueError("partial_f requires fixed sex and the identity link")
+        for name in ("comparison_block", "comparison_age_view", "interaction_null_formula"):
+            if manifest.get(name) != comparison_settings[name]:
+                raise ValueError("Saved F-test metadata differs from the comparison settings")
+        blocks = _f_test_blocks(comparison_settings)
+        if (manifest.get("f_test_blocks") != blocks
+                or manifest.get("planned_f_tests") != manifest["planned_feature_fits"] * len(blocks)):
+            raise ValueError("Saved F-test coverage differs from the planned fits")
+    if "null_references" in manifest and manifest.get("null_reference_schema_version") != 1:
+        raise ValueError("Unsupported null-reference schema")
     _missing_policy(manifest=manifest)
     normalization_mode = manifest.get("global_field_normalization", "as-is")
     if normalization_mode not in ("as-is", "raw", "normalized"):
@@ -586,7 +748,14 @@ def _read_config(root, entry, cohort_options=None):
     return frame
 
 
-def _sampled_feature(root, manifest, entry, frame, label, column, mode, cohort_options):
+def _read_reference_input(root, mode, reference):
+    return pd.read_csv(root / "null" / mode / reference["null_reference_id"] / "model_input.csv",
+                       float_precision="round_trip", keep_default_na=False, na_values=["", "NaN", "nan"],
+                       dtype={name: str for name in reference.get("input_text_columns", ["person_id", "sex"])})
+
+
+def _sampled_feature(root, manifest, entry, frame, label, column, mode, cohort_options,
+                     reference_kind="primary"):
     missing = _missing_policy(manifest=manifest)
     data, cohort, audit = _feature_sample(frame, label, column,
                                           missing=missing, cohort_options=cohort_options)
@@ -594,21 +763,45 @@ def _sampled_feature(root, manifest, entry, frame, label, column, mode, cohort_o
         expected = manifest["feature_cohorts"][entry["configuration_id"]][label]
         if audit != expected:
             raise ValueError("Prepared feature cohort differs from its frozen plan")
-    else:
+    elif "null_references" not in manifest:
         audit = {"cohort_id": entry["cohort_id"], "cohort_sha256": entry["cohort_sha256"]}
-    folder = root / "null" / mode / audit["cohort_id"]
+    if "null_references" in manifest:
+        reference_id = manifest["feature_null_references"][entry["configuration_id"]][mode][label][reference_kind]
+        options = _reference_options(_formula_options(manifest=manifest, sex_effect=mode),
+                                     _comparison_settings(manifest=manifest), reference_kind)
+        expected, _ = _null_reference(
+            data, cohort, audit, mode, options, _model_options(manifest=manifest),
+            {name: manifest[name] for name in NORMALIZATION_COLUMNS})
+        reference = manifest["null_references"][reference_id]
+        if reference_id != expected["null_reference_id"] or any(
+                reference.get(name) != value for name, value in expected.items()):
+            raise ValueError("Prepared null-reference identity differs from its frozen design")
+        audit["null_reference_id"] = reference_id
+        folder = root / "null" / mode / reference_id
+        saved = _read_reference_input(root, mode, reference)
+        actual_input_hash = hashlib.sha256(json.dumps(
+            _safe(saved.to_dict("records")), sort_keys=True, allow_nan=False).encode()).hexdigest()
+        if actual_input_hash != reference["input_data_sha256"]:
+            raise ValueError("Prepared null-reference input differs from its frozen design")
+    else:
+        folder = root / "null" / mode / audit["cohort_id"]
+        saved = pd.read_csv(folder / "model_input.csv", float_precision="round_trip",
+                            keep_default_na=False, na_values=["", "NaN", "nan"])
     null_status = json.loads((folder / "status.json").read_text())
-    saved = pd.read_csv(folder / "model_input.csv", float_precision="round_trip",
-                        keep_default_na=False, na_values=["", "NaN", "nan"])
     if cohort.empty:
-        if not saved.empty or list(saved) != list(cohort):
+        if not saved.empty or not set(cohort).issubset(saved):
             raise ValueError("Saved empty null and feature cohorts differ")
     else:
         require_same_cohort(saved, cohort, **cohort_options)
     if null_status["cohort_sha256"] != audit["cohort_sha256"]:
         raise ValueError("Saved null and feature cohort hashes differ")
+    if "null_references" in manifest and (
+            null_status.get("null_reference_id") != reference_id
+            or null_status.get("model_id") != reference["null_model_id"]
+            or null_status.get("reference_input_sha256") != reference["input_data_sha256"]):
+        raise ValueError("Saved null metadata differs from its frozen reference")
     _check_descriptor(null_status, _descriptor(manifest, mode), "Saved null")
-    if missing == "per-feature":
+    if missing == "per-feature" or "null_references" in manifest:
         audit.update(n_series=len(data), n_dropped=audit["n_missing"])
     return data, cohort, null_status, audit
 
@@ -655,7 +848,7 @@ def fit_task(analysis_name, task_id):
     options = _formula_options(manifest=manifest, sex_effect=mode)
     model_options = _model_options(manifest=manifest)
     comparison_settings = _comparison_settings(manifest=manifest)
-    statuses, coefficients, comparisons = [], [], []
+    statuses, coefficients, comparisons, f_tests = [], [], [], []
     identity = {key: value for key, value in entry.items() if key not in {"path", "sha256"}}
     # Source datasets are retained per observation in configurations/*.csv.
     identity.update({name: json.dumps(identity[name], sort_keys=True) for name in (
@@ -664,7 +857,7 @@ def fit_task(analysis_name, task_id):
         data, cohort, null_status, sample_audit = _sampled_feature(
             root, manifest, entry, frame, label, column, mode, cohort_options)
         fit_identity = {**identity, **sample_audit}
-        if _missing_policy(manifest=manifest) == "per-feature":
+        if _missing_policy(manifest=manifest) == "per-feature" or "null_references" in manifest:
             fit_identity["n_people"] = int(data.person_id.nunique())
         initial = _null_initial(null_status, data, mode, options, model_options)
         fit_kwargs = {"initial": initial} if initial is not None else {}
@@ -673,14 +866,14 @@ def fit_task(analysis_name, task_id):
         annotations = _feature_annotations(manifest, label)
         status = {**annotations, **fit_identity, **status, "feature_id": label,
                   "sex_effect_choice": mode, "patient_random_effect": False, **descriptor}
-        if comparison_settings["method"] == "auto":
+        if comparison_settings["method"] != "none":
             from .model_comparison import COMPARISON_FIELDS, compare_model_pair
 
             full_spec, null_spec = manifest["models"][mode]["full"], manifest["models"][mode]["null"]
             metrics = compare_model_pair(
                 data, full_status=status, null_status=null_status,
                 full_formula=full_spec["fixed_formula"], null_formula=null_spec["fixed_formula"],
-                sex_effect=mode, link_function=model_options["link_function"], method="auto",
+                sex_effect=mode, link_function=model_options["link_function"], method=comparison_settings["method"],
             )
             if (not isinstance(metrics, dict) or set(metrics) != set(COMPARISON_FIELDS)
                     or any(not name.startswith("comparison_") for name in metrics)
@@ -690,6 +883,30 @@ def fit_task(analysis_name, task_id):
             comparisons.append({**annotations, **fit_identity, **descriptor,
                                 "feature_id": label, "sex_effect_choice": mode,
                                 "model_id": status["model_id"], **metrics})
+            if comparison_settings["method"] == "partial_f":
+                common = {**annotations, **fit_identity, **descriptor,
+                          "analysis": manifest["analysis_name"], "outcome": "cgi_change",
+                          "feature_id": label, "sex_effect_choice": mode,
+                          "model_id": status["model_id"], "n_observations": len(data),
+                          "full_fit_status": status["status"], "full_fit_error": status.get("error", ""),
+                          "null_fit_status": null_status["status"], "null_fit_error": null_status.get("error", ""),
+                          "comparison_age_view": comparison_settings["comparison_age_view"]}
+                f_tests.append({**common, "comparison_block": comparison_settings["comparison_block"], **metrics})
+                if comparison_settings["interaction_null_formula"]:
+                    _, _, interaction_null, interaction_audit = _sampled_feature(
+                        root, manifest, entry, frame, label, column, mode, cohort_options,
+                        reference_kind="interaction")
+                    interaction_options = _reference_options(options, comparison_settings, "interaction")
+                    interaction_spec = get_model_spec(mode, null=True, model_variant=MODEL_VARIANT,
+                                                       **interaction_options, **model_options)
+                    interaction_metrics = compare_model_pair(
+                        data, full_status=status, null_status=interaction_null,
+                        full_formula=full_spec["fixed_formula"], null_formula=interaction_spec["fixed_formula"],
+                        sex_effect=mode, link_function=model_options["link_function"], method="partial_f")
+                    f_tests.append({**common, **interaction_audit,
+                                    "null_fit_status": interaction_null["status"],
+                                    "null_fit_error": interaction_null.get("error", ""),
+                                    "comparison_block": "interaction", **interaction_metrics})
         statuses.append(status)
         if fitted.empty and _missing_policy(manifest=manifest) == "per-feature":
             fitted = _missing_coefficients(frame, data, status, mode, options, model_options)
@@ -702,21 +919,26 @@ def fit_task(analysis_name, task_id):
     _csv(folder / "coefficients.csv", pd.concat(coefficients, ignore_index=True)
          if coefficients else _empty_coefficients(identity))
     artifact_names = ["fit_status.csv", "coefficients.csv"]
-    if comparison_settings["method"] == "auto":
+    if comparison_settings["method"] != "none":
         from .model_comparison import COMPARISON_FIELDS
 
         comparison_table = (pd.DataFrame(comparisons) if comparisons else
                             pd.DataFrame(columns=[*COMPARISON_KEY, *MODEL_FIELDS, *COMPARISON_FIELDS]))
         _csv(folder / "model_comparisons.csv", comparison_table)
         artifact_names.append("model_comparisons.csv")
+    if comparison_settings["method"] == "partial_f":
+        _csv(folder / "f_tests.csv", pd.DataFrame(f_tests))
+        artifact_names.append("f_tests.csv")
     summary = {**task, "comparison_settings": comparison_settings,
                "attempted": len(statuses), "valid_wald": int(status_table.status.eq("ok").sum()),
                "failed_wald": int(status_table.status.eq("failed").sum()),
                "converged": int(status_table.converged.eq(True).sum()), "status": "complete",
                "artifacts_sha256": {name: _sha(folder / name) for name in artifact_names}}
-    if comparison_settings["method"] == "auto":
+    if comparison_settings["method"] != "none":
         summary.update(comparison_settings=comparison_settings, comparison_rows=len(comparisons),
                        model_comparisons=_comparison_counts(comparison_table))
+    if comparison_settings["method"] == "partial_f":
+        summary.update(f_test_rows=len(f_tests), f_test_blocks=manifest["f_test_blocks"])
     _json(folder / "complete.json", summary)
     return summary
 
@@ -731,7 +953,7 @@ def finalize_run(analysis_name):
     missing = _missing_policy(manifest=manifest)
     if (root / "summary.json").exists():
         raise FileExistsError("Run already finalized")
-    statuses, coefficients, receipts, comparisons = [], [], [], []
+    statuses, coefficients, receipts, comparisons, f_tests = [], [], [], [], []
     for task in manifest["tasks"]:
         config_entry = next(entry for entry in manifest["configurations"]
                             if entry["configuration_id"] == task["configuration_id"])
@@ -756,7 +978,11 @@ def finalize_run(analysis_name):
             raise ValueError("Fit-task identity mismatch")
         for _, row in table.iterrows():
             _check_descriptor(row, descriptor, "Fit-task status")
-        if comparison_settings["method"] == "auto":
+            if "null_references" in manifest:
+                expected_reference = manifest["feature_null_references"][task["configuration_id"]][task["sex_effect"]][row.feature_id]["primary"]
+                if row.get("null_reference_id") != expected_reference:
+                    raise ValueError("Fit-task primary null reference differs from its frozen plan")
+        if comparison_settings["method"] != "none":
             from .model_comparison import COMPARISON_FIELDS
 
             if (receipt.get("comparison_settings") != comparison_settings
@@ -777,9 +1003,13 @@ def finalize_run(analysis_name):
             expected_null = manifest["models"][task["sex_effect"]]["null"]["model_id"]
             if (indexed.comparison_full_model_id.ne(expected_rows.index.get_level_values("model_id")).any()
                     or indexed.comparison_null_model_id.ne(expected_null).any()
-                    or indexed.comparison_requested_method.ne("auto").any()
+                    or indexed.comparison_requested_method.ne(comparison_settings["method"]).any()
                     or indexed.cohort_sha256.ne(expected_rows.cohort_sha256).any()):
                 raise ValueError("Model-comparison full/null or cohort identity mismatch")
+            if "null_references" in manifest and (
+                    "null_reference_id" not in indexed
+                    or indexed.null_reference_id.ne(expected_rows.null_reference_id).any()):
+                raise ValueError("Model-comparison null reference differs from its fit task")
             for _, row in compared.iterrows():
                 _check_descriptor(row, descriptor, "Model-comparison artifact")
             for name in COMPARISON_FIELDS:
@@ -789,6 +1019,61 @@ def finalize_run(analysis_name):
             if not compared.comparison_status.isin(["ok", "unavailable", "failed"]).all():
                 raise ValueError("Invalid model-comparison status")
             comparisons.append(compared)
+        if comparison_settings["method"] == "partial_f":
+            from .model_comparison import COMPARISON_FIELDS
+            expected_count = task["n_features"] * len(manifest["f_test_blocks"])
+            if (receipt.get("f_test_rows") != expected_count
+                    or receipt.get("f_test_blocks") != manifest["f_test_blocks"]
+                    or "f_tests.csv" not in receipt["artifacts_sha256"]):
+                raise ValueError("Incomplete F-test task receipt")
+            tests = pd.read_csv(folder / "f_tests.csv", dtype={name: str for name in MODEL_FIELDS})
+            required = {*COMPARISON_KEY, *COMPARISON_FIELDS, "comparison_block", "comparison_age_view",
+                        "analysis", "null_reference_id", "cohort_sha256", "n_observations"}
+            if len(tests) != expected_count or not required.issubset(tests):
+                raise ValueError("Incomplete F-test task artifact")
+            test_key = [*COMPARISON_KEY, "comparison_block"]
+            if tests.duplicated(test_key).any():
+                raise ValueError("Duplicated F-test contrast identity")
+            expected_pairs = {(feature, block) for feature in manifest["features"] for block in manifest["f_test_blocks"]}
+            if set(zip(tests.feature_id, tests.comparison_block)) != expected_pairs:
+                raise ValueError("F-test contrast coverage differs from the planned features")
+            indexed_status = table.set_index("feature_id")
+            for _, row in tests.iterrows():
+                status = indexed_status.loc[row.feature_id]
+                kind = "interaction" if row.comparison_block == "interaction" else "primary"
+                reference_id = manifest["feature_null_references"][task["configuration_id"]][task["sex_effect"]][row.feature_id][kind]
+                reference = manifest["null_references"][reference_id]
+                expected_options = _reference_options(
+                    _formula_options(manifest=manifest, sex_effect=task["sex_effect"]), comparison_settings, kind)
+                expected_spec = get_model_spec(task["sex_effect"], null=True, model_variant=MODEL_VARIANT,
+                                               **expected_options, **model_options)
+                if (row.configuration_id != task["configuration_id"] or row.sex_effect_choice != task["sex_effect"]
+                        or row.comparison_age_view != comparison_settings["comparison_age_view"]
+                        or row.analysis != manifest["analysis_name"] or row.model_id != status.model_id
+                        or row.comparison_full_model_id != status.model_id
+                        or row.comparison_null_model_id != reference["null_model_id"]
+                        or row.comparison_null_formula != reference["null_formula"]
+                        or row.comparison_requested_method != "partial_f"
+                        or row.null_reference_id != reference_id
+                        or reference_id != "ref_" + reference["fingerprint_sha256"]
+                        or reference["formula_options"] != expected_options
+                        or reference["null_formula"] != expected_spec["fixed_formula"]
+                        or reference["null_model_id"] != expected_spec["model_id"]
+                        or reference["normalization"] != {name: manifest[name] for name in NORMALIZATION_COLUMNS}
+                        or reference["cohort_sha256"] != status.cohort_sha256
+                        or reference["n_observations"] != status.n_observations
+                        or row.cohort_sha256 != status.cohort_sha256
+                        or row.n_observations != status.n_observations):
+                    raise ValueError("F-test identity differs from its frozen full/reference pair")
+                _check_descriptor(row, descriptor, "F-test artifact")
+                if row.comparison_status not in ("ok", "unavailable", "failed"):
+                    raise ValueError("Invalid F-test status")
+                if kind == "primary":
+                    for name in COMPARISON_FIELDS:
+                        first, second = row[name], status[name]
+                        if not (pd.isna(first) and pd.isna(second)) and str(first) != str(second):
+                            raise ValueError("Primary F-test metrics differ from the fit status")
+            f_tests.append(tests)
         statuses.append(table)
         if (folder / "coefficients.csv").stat().st_size > 1:
             fitted = pd.read_csv(folder / "coefficients.csv", dtype={name: str for name in MODEL_FIELDS})
@@ -802,9 +1087,11 @@ def finalize_run(analysis_name):
     aic_tables, null_statuses = [], []
     for mode in manifest["sex_effects"]:
         options = _formula_options(manifest=manifest, sex_effect=mode)
-        for cohort_id in sorted(set(all_status.loc[all_status.sex_effect_choice.eq(mode), "cohort_id"])):
-            selected = all_status.loc[all_status.sex_effect_choice.eq(mode) & all_status.cohort_id.eq(cohort_id)]
+        reference_column = "null_reference_id" if "null_references" in manifest else "cohort_id"
+        for reference_id in sorted(set(all_status.loc[all_status.sex_effect_choice.eq(mode), reference_column])):
+            selected = all_status.loc[all_status.sex_effect_choice.eq(mode) & all_status[reference_column].eq(reference_id)]
             first = selected.iloc[0]
+            cohort_id = first.cohort_id
             first_entry = next(item for item in manifest["configurations"]
                                if item["configuration_id"] == first.configuration_id)
             first_frame = _read_config(root, first_entry, cohort_options)
@@ -814,6 +1101,8 @@ def finalize_run(analysis_name):
             if _sample_cohort_digest(cohort, cohort_options) != null["cohort_sha256"]:
                 raise ValueError("Null-model data changed after preparation")
             null_statuses.append(null)
+            null_data = (_read_reference_input(root, mode, manifest["null_references"][reference_id])
+                         if "null_references" in manifest else cohort)
             for config_id, config_status in selected.groupby("configuration_id", sort=True):
                 entry = next(item for item in manifest["configurations"] if item["configuration_id"] == config_id)
                 frame = _read_config(root, entry, cohort_options)
@@ -822,6 +1111,8 @@ def finalize_run(analysis_name):
                         root, manifest, entry, frame, label, manifest["features"][label], mode, cohort_options)
                     if audit["cohort_id"] != cohort_id:
                         raise ValueError("Feature results use a different null cohort")
+                    if "null_references" in manifest and audit["null_reference_id"] != reference_id:
+                        raise ValueError("Feature results use a different reduced-model reference")
                     return data
                 aic_status = config_status.drop(columns=[name for name in config_status if name.startswith("comparison_")])
                 unavailable = cohort.empty
@@ -829,7 +1120,7 @@ def finalize_run(analysis_name):
                     try:
                         # Invalid tiny subsets can lack sex categories or
                         # cannot construct the null's categorical design.
-                        get_model_spec(mode, null=True, model_variant=MODEL_VARIANT, data=cohort,
+                        get_model_spec(mode, null=True, model_variant=MODEL_VARIANT, data=null_data,
                                        **options, **model_options)
                     except ValueError:
                         if null.get("status") != "failed" or null.get("converged"):
@@ -846,7 +1137,7 @@ def finalize_run(analysis_name):
                 aic_tables.append(compare_hcp_models(
                     aic_status, null, sex_effect=mode, cohort=cohort, **options, **model_options,
                     cohort_options=cohort_options,
-                    feature_data=data_for_feature,
+                    feature_data=data_for_feature, null_data=null_data,
                 ))
     aic = pd.concat(aic_tables, ignore_index=True)
     # The comparison helper's legacy null-reference schema omits this field;
@@ -864,11 +1155,16 @@ def finalize_run(analysis_name):
          if coefficients else _empty_coefficients())
     _csv(root / "null_results.csv", pd.DataFrame(null_statuses))
     _csv(root / "aic/comparisons.csv", aic)
-    if comparison_settings["method"] == "auto":
+    if comparison_settings["method"] != "none":
         all_comparisons = pd.concat(comparisons, ignore_index=True)
         if len(all_comparisons) != manifest["planned_feature_fits"]:
             raise ValueError("Overall model-comparison count differs from plan")
         _csv(root / "model_comparisons.csv", all_comparisons)
+    if comparison_settings["method"] == "partial_f":
+        all_f_tests = pd.concat(f_tests, ignore_index=True)
+        if len(all_f_tests) != manifest["planned_f_tests"]:
+            raise ValueError("Overall F-test count differs from the frozen plan")
+        _csv(root / "f_tests.csv", all_f_tests)
     plots = []
     for mode in manifest["sex_effects"]:
         options = _formula_options(manifest=manifest, sex_effect=mode)
@@ -891,12 +1187,19 @@ def finalize_run(analysis_name):
                "global_field_normalization": manifest.get("global_field_normalization", "as-is"),
                **{name: manifest[name] for name in NORMALIZATION_COLUMNS if name in manifest},
                "missing": missing,
-               "attempted_feature_fits": len(all_status), "null_fits": len(null_statuses),
+               "attempted_feature_fits": len(all_status),
+               "null_fits": len(manifest["null_references"]) if "null_references" in manifest else len(null_statuses),
                "n_configurations": len(manifest["configurations"]), "n_features": len(manifest["features"]),
                "sex_effects": mode_counts, "plots": plots, "tasks": receipts,
                "completed_at_utc": datetime.now(timezone.utc).isoformat()}
-    if comparison_settings["method"] == "auto":
+    if comparison_settings["method"] != "none":
         summary.update(comparison_settings=comparison_settings,
                        model_comparisons=_comparison_counts(all_comparisons))
+    if comparison_settings["method"] == "partial_f":
+        summary.update(comparison_block=comparison_settings["comparison_block"],
+                       comparison_age_view=comparison_settings["comparison_age_view"],
+                       f_test_blocks=manifest["f_test_blocks"], planned_f_tests=manifest["planned_f_tests"],
+                       f_test_rows=len(all_f_tests), primary_null_fits=len(null_statuses),
+                       artifacts_sha256={"f_tests.csv": _sha(root / "f_tests.csv")})
     _json(root / "summary.json", summary)
     return _safe(summary)

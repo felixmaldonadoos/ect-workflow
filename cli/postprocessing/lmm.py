@@ -26,8 +26,12 @@ def parse_args(argv=None):
                         default="as-is", help="Preserve saved ROI values (default), require raw values, or divide by the saved global field mean.")
     parser.add_argument("--atlas", help="Atlas label for standalone report discovery.")
     parser.add_argument("--link-function", choices=("identity", "log"), default="identity")
-    parser.add_argument("--model-comparison", choices=("none", "auto"), default="none",
-                        help="Optional full/null comparison: partial F for nested OLS, bidirectional J for nonnested OLS.")
+    parser.add_argument("--model-comparison", choices=("none", "auto", "partial_f"), default="none",
+                        help="Optional full/null comparison; partial_f requires nested fixed-sex identity models.")
+    parser.add_argument("--comparison-block", choices=("efield", "dosage", "electrode_placement"))
+    parser.add_argument("--comparison-age-view", choices=("standard", "binned"))
+    parser.add_argument("--interaction-null-formula",
+                        help="Additional interaction-only reference for the efield partial-F experiment.")
     parser.add_argument("--sex-effect", choices=("fixed", "random", "both"), default="both")
     parser.add_argument("--features", nargs="+", help="Optional ROI identifiers, for example lh.Vis rh.Vis.")
     parser.add_argument("--missing", choices=("error", "per-feature"), default="error",

@@ -48,6 +48,7 @@ def _add_comparisons(folder):
             comparison_f_p_value=".0000000001" if eligible and index == 0 else "",
             comparison_f_df_num="2" if eligible and index == 0 else "",
             comparison_f_df_den="29" if eligible and index == 0 else "",
+            comparison_cohens_f_squared=str(22 * 2 / 29) if eligible and index == 0 else "NaN",
             comparison_j_full_into_null_statistic="-8" if eligible and index == 1 else "",
             comparison_j_full_into_null_p_value=".00000002" if eligible and index == 1 else "",
             comparison_j_full_into_null_status="ok" if eligible and index == 1 else "not_applicable",

@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 
 from .aic import _boolean, _eligibility, _number
-from .cohort import canonical_cohort, cohort_sha256
+from .cohort import canonical_cohort, cohort_sha256, require_same_cohort
 from .model_spec import get_model_spec, model_descriptor, resolve_formula_options
 
 
@@ -28,6 +28,7 @@ MODEL_FIELDS = ("link_function", "distribution_family", "fit_backend", "estimati
                 "coefficient_scale", "backend_version")
 REFERENCE_CONTEXT_COLUMNS = [
     *CONFIGURATION_COLUMNS, "configuration_id", "cohort_id", "cohort_sha256",
+    "null_reference_id",
     "dataset_mode", "source_dataset_roots", "source_dataset_counts", "n_series",
     "master_file", "source_master_path", "source_master_sha256",
 ]
@@ -140,9 +141,23 @@ def _assess(row: pd.Series, spec: dict, cohort: pd.DataFrame, *, null: bool,
     return reasons, caveats
 
 
+def _check_reference_identity(feature_status, null_status):
+    reference_id = null_status.get("null_reference_id")
+    reference_present = isinstance(reference_id, str) and bool(reference_id.strip())
+    reference_supplied = reference_id is not None and not pd.isna(reference_id) and str(reference_id).strip() != ""
+    feature_ids = (feature_status["null_reference_id"] if "null_reference_id" in feature_status
+                   else pd.Series(dtype=object))
+    feature_present = feature_ids.notna() & feature_ids.astype(str).str.strip().ne("")
+    if reference_supplied or feature_present.any():
+        if (not reference_present or len(feature_ids) != len(feature_status)
+                or not feature_ids.eq(reference_id).all()):
+            raise ValueError("HCP AIC feature and null_reference_id differ")
+
+
 def unavailable_hcp_comparisons(feature_status, null_status, *, sex_effect, reason,
                                 cohort_digest, n_observations, **model_options):
     """Keep unfit ROI cohorts visible without inventing likelihood comparisons."""
+    _check_reference_identity(feature_status, null_status)
     descriptor = model_descriptor(sex_effect, **model_options)
     records = []
     for _, row in feature_status.iterrows():
@@ -175,7 +190,7 @@ def compare_hcp_models(feature_status: pd.DataFrame, null_status: dict, *,
                        include_baseline: bool = True, include_ef_interaction: bool = True,
                        age_sex_interaction: bool = False, formula=None, null_formula=None,
                        full_spec=None, null_spec=None, cohort_columns=None, feature_data=None,
-                       link_function="identity", cohort_options=None) -> pd.DataFrame:
+                       link_function="identity", cohort_options=None, null_data=None) -> pd.DataFrame:
     """Rank ROI candidates and a null reference within each HCP configuration.
 
     Weights include the null reference. ``delta_aic_vs_null`` is candidate AIC
@@ -205,11 +220,13 @@ def compare_hcp_models(feature_status: pd.DataFrame, null_status: dict, *,
         raise ValueError("HCP AIC cohort must contain exactly one row per treatment series")
     levels = sorted(shared.sex.astype(str).unique().tolist())
     digest = cohort_sha256(shared, **cohort_options)
+    reference_data = shared if null_data is None else null_data
+    require_same_cohort(shared, reference_data, **cohort_options)
     supplied_full_spec = full_spec
     full_spec = _model_spec(sex_effect, null=False, levels=levels, options=options, supplied=full_spec,
                             link_function=link_function,
                             require_counts=feature_data is None)
-    null_spec = _model_spec(sex_effect, null=True, levels=levels, options=options, supplied=null_spec, data=shared,
+    null_spec = _model_spec(sex_effect, null=True, levels=levels, options=options, supplied=null_spec, data=reference_data,
                             link_function=link_function)
     if feature_data is not None and not callable(feature_data):
         raise ValueError("HCP AIC feature_data must be a callable accepting a feature ID")
@@ -231,6 +248,7 @@ def compare_hcp_models(feature_status: pd.DataFrame, null_status: dict, *,
     if data.feature_id.eq("null").any():
         raise ValueError("HCP AIC feature_id='null' is reserved for the shared null")
     reference = pd.Series(null_status)
+    _check_reference_identity(data, reference)
     _check_status(reference, null_spec, shared, digest)
     null_reasons, null_caveats = _assess(reference, null_spec, shared, null=True, null_likelihood=None)
     null_eligible = not null_reasons

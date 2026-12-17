@@ -148,8 +148,9 @@ def resolve_formula_options(*, include_baseline=True, include_ef_interaction=Tru
         raise ValueError("Custom models require both formula and null_formula")
     if formula is not None:
         formula, null_formula = _normalize_formula(formula), _normalize_formula(null_formula)
-        if _FEATURE_COLUMNS.intersection(formula_columns(null_formula)):
-            raise ValueError("The shared null formula cannot reference E or E_x_ef_sf")
+        # A reduced model may retain ROI-specific field predictors. The staged
+        # workflow fingerprints those reference designs separately from the
+        # clinical cohort, so they cannot share an unrelated ROI's null fit.
         from patsy import ModelDesc
 
         term_columns = [set(column for factor in term.factors for column in _factor_columns(factor.code))

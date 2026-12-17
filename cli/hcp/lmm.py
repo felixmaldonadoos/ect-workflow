@@ -27,8 +27,12 @@ def parse_args(argv=None):
                          default="as-is", help="Preserve saved ROI values (default), require raw values, or divide by the saved global field mean")
     prepare.add_argument("--atlas", help="Atlas label for standalone report discovery")
     prepare.add_argument("--link-function", choices=("identity", "log"), default="identity")
-    prepare.add_argument("--model-comparison", choices=("none", "auto"), default="none",
-                         help="Optional nested partial F or nonnested bidirectional J comparison for identity/fixed fits")
+    prepare.add_argument("--model-comparison", choices=("none", "auto", "partial_f"), default="none",
+                         help="Optional full/null comparison; partial_f requires nested fixed-sex identity models")
+    prepare.add_argument("--comparison-block", choices=("efield", "dosage", "electrode_placement"))
+    prepare.add_argument("--comparison-age-view", choices=("standard", "binned"))
+    prepare.add_argument("--interaction-null-formula",
+                         help="Additional interaction-only reference for the efield partial-F experiment")
     prepare.add_argument("--sex-effect", choices=["fixed", "random", "both"], default="both")
     prepare.add_argument("--formula", help="Exact full fixed-effects Patsy formula; pair with --null-formula")
     prepare.add_argument("--null-formula", help="Matching null/reference fixed-effects formula; may be nonnested")

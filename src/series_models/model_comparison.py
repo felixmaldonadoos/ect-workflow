@@ -1,9 +1,10 @@
 """Classical full/reference OLS comparisons without changing saved fits.
 
 Partial F applies when the reference design is a strict subspace of the full
-design. Davidson--MacKinnon J tests apply in both directions for nonnested
-designs. These classical procedures are intentionally unavailable for mixed
-models and nonidentity links.
+design. Automatic comparisons use Davidson--MacKinnon J tests in both
+directions for nonnested designs. Strict ``partial_f`` comparisons reject
+nonnested pairs and leave deficient designs unavailable. These classical
+procedures are intentionally unavailable for mixed models and nonidentity links.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ COMPARISON_FIELDS = (
     "comparison_n_observations", "comparison_full_rank", "comparison_null_rank",
     "comparison_full_rss", "comparison_null_rss",
     "comparison_f_statistic", "comparison_f_p_value", "comparison_f_df_num", "comparison_f_df_den",
+    "comparison_partial_r_squared", "comparison_cohens_f_squared",
     "comparison_j_full_into_null_statistic", "comparison_j_full_into_null_p_value",
     "comparison_j_full_into_null_df_den", "comparison_j_full_into_null_status", "comparison_j_full_into_null_reason",
     "comparison_j_null_into_full_statistic", "comparison_j_null_into_full_p_value",
@@ -213,11 +215,14 @@ def compare_model_pair(frame, *, full_status, null_status, full_formula, null_fo
     null model, and therefore tests the null/reference model as the base.
     Missing rows are never dropped. Unsupported fitted model classes retain
     their identities and return an explicit unavailable comparison.
+    ``partial_f`` requires the null design to be nested in the full design;
+    it never substitutes a J test when the nesting requirement fails.
     """
-    if method not in ("none", "auto"):
-        raise ValueError("model comparison method must be none or auto")
+    if method not in ("none", "auto", "partial_f"):
+        raise ValueError("model comparison method must be none, auto, or partial_f")
     full_status, null_status = dict(full_status), dict(null_status)
     result = dict.fromkeys(COMPARISON_FIELDS)
+    result["comparison_cohens_f_squared"] = float("nan")
     result.update(
         comparison_version="1", comparison_requested_method=method,
         comparison_status="unavailable", comparison_reason="", comparison_method="none",
@@ -235,6 +240,8 @@ def compare_model_pair(frame, *, full_status, null_status, full_formula, null_fo
     if sex_effect != "fixed" or link_function != "identity":
         result["comparison_reason"] = "unsupported_non_ols_model"
         return result
+    if method == "partial_f":
+        result.update(comparison_method="partial_f", comparison_reference_distribution="F")
     try:
         full_formula, null_formula = _normalize_formula(full_formula), _normalize_formula(null_formula)
         result.update(comparison_full_formula=full_formula, comparison_null_formula=null_formula)
@@ -244,6 +251,9 @@ def compare_model_pair(frame, *, full_status, null_status, full_formula, null_fo
         if np.iscomplexobj(outcome) or any(isinstance(value, (bool, np.bool_)) for value in outcome):
             raise ValueError("Comparison outcome must contain finite real numeric values")
         y = pd.to_numeric(frame["cgi_change"], errors="raise").to_numpy(dtype=float)
+        if not len(y) and method == "partial_f":
+            result["comparison_n_observations"] = 0
+            raise _Ineligible("no_complete_case_observations")
         if not len(y) or not np.isfinite(y).all():
             raise ValueError("Comparison outcome must be nonempty and finite")
         n = len(y)
@@ -257,6 +267,13 @@ def compare_model_pair(frame, *, full_status, null_status, full_formula, null_fo
                       comparison_full_rss=full.rss, comparison_null_rss=null.rss)
         relation = _relation(full, null)
         result["comparison_relation"] = relation
+        if method == "partial_f":
+            if full.rank < full_design.shape[1]:
+                raise _Ineligible("rank_deficient_full_design")
+            if null.rank < null_design.shape[1]:
+                raise _Ineligible("rank_deficient_null_design")
+            if relation in ("nonnested", "full_nested_in_null"):
+                raise ValueError("partial_f_requires_null_nested_in_full")
         _check_rss(full_status, full, n, y, "full")
         _check_rss(null_status, null, n, y, "null")
         if full.rss <= _zero_rss_threshold(y) or null.rss <= _zero_rss_threshold(y):
@@ -275,7 +292,14 @@ def compare_model_pair(frame, *, full_status, null_status, full_formula, null_fo
             p_value = float(f_distribution.sf(statistic, numerator_df, denominator_df))
             if not np.isfinite(statistic) or not np.isfinite(p_value):
                 raise ValueError("Nonfinite partial F comparison")
-            result.update(comparison_status="ok", comparison_f_statistic=float(statistic), comparison_f_p_value=p_value)
+            # Use RSS directly: partial R-squared can round to one for very
+            # strong effects, making its odds transformation lose precision.
+            cohens_f_squared = max(0.0, difference) / full.rss
+            result.update(comparison_status="ok", comparison_f_statistic=float(statistic),
+                          comparison_f_p_value=p_value,
+                          comparison_partial_r_squared=float(max(0.0, difference) / null.rss),
+                          comparison_cohens_f_squared=(float(cohens_f_squared)
+                              if np.isfinite(cohens_f_squared) else float("nan")))
         elif relation in ("equivalent", "full_nested_in_null"):
             result["comparison_reason"] = ("equivalent_model_spaces" if relation == "equivalent"
                                              else "full_is_restricted_relative_to_null")

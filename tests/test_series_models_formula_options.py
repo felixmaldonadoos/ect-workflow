@@ -209,12 +209,20 @@ def test_nonnested_custom_pairs_are_identified_without_being_rejected():
     ("cgi_change ~ E", None, "both"),
     ("cgi_end ~ E", "cgi_change ~ 1", "outcome"),
     ("cgi_change ~ E + C(person_id)", "cgi_change ~ 1", "identifiers"),
-    ("cgi_change ~ E", "cgi_change ~ E_x_ef_sf", "shared null"),
     ("cgi_change ~ E + (1 | sex)", "cgi_change ~ 1", "R-style"),
 ])
 def test_invalid_custom_specifications_fail_before_fitting(full, null, match):
     with pytest.raises(ValueError, match=match):
         FitSettings(sex_effect="fixed", formula=full, null_formula=null)
+
+
+def test_reduced_formula_can_retain_roi_field_predictors():
+    frame = rows()
+    settings = FitSettings(sex_effect="fixed", formula="cgi_change ~ E + E_x_ef_sf + age",
+                           null_formula="cgi_change ~ E + age")
+    coefficients, status = fit_null(frame, settings)
+    assert status["status"] == "ok"
+    assert set(coefficients.term) == {"Intercept", "E", "age"}
 
 
 def test_quoted_baseline_alias_and_formula_ids_are_stable():

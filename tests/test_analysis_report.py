@@ -388,6 +388,56 @@ def test_duplicate_subset_null_references_are_rejected(saved_runs):
         build(saved_runs)
 
 
+def add_roi_dependent_null_references(saved_runs):
+    """Distinct reduced E inputs may share the same clinical cohort."""
+    identities = {}
+    for row in saved_runs.fits:
+        key = (row["sex_effect_choice"], row["feature_id"])
+        identities[key] = "reference_" + "_".join(key)
+        row.update(cohort_sha256="same_clinical_cohort", null_reference_id=identities[key])
+    for row in saved_runs.coefficients:
+        row["null_reference_id"] = identities[row["sex_effect_choice"], row["feature_id"]]
+    for row in saved_runs.comparisons:
+        key = (row["sex_effect_choice"], row["feature_id"] if row["is_null"] == "False" else "lh.ROI_A")
+        row.update(cohort_sha256="same_clinical_cohort", null_reference_id=identities[key])
+    reference = next(row for row in saved_runs.comparisons
+                     if row["is_null"] == "True" and row["sex_effect_choice"] == "fixed")
+    saved_runs.comparisons.append({**reference, "null_reference_id": identities["fixed", "rh.ROI_B"]})
+    write_csv(saved_runs.lmm_dir / "fit_status.csv", saved_runs.fits)
+    write_csv(saved_runs.lmm_dir / "coefficients.csv", saved_runs.coefficients)
+    write_csv(saved_runs.lmm_dir / "aic/comparisons.csv", saved_runs.comparisons)
+
+
+def test_roi_dependent_nulls_with_same_cohort_remain_distinct(saved_runs):
+    add_roi_dependent_null_references(saved_runs)
+    build(saved_runs)
+    rows = read_csv(saved_runs.output / "lmm_aic.csv")
+    references = [row for row in rows if row["is_null"] == "True"]
+    assert len(references) == 3
+    assert len({row["null_reference_id"] for row in references}) == 3
+    assert {row["cohort_sha256"] for row in references} == {"same_clinical_cohort"}
+    fits = read_csv(saved_runs.output / "lmm_fits.csv")
+    assert len({row["null_reference_id"] for row in fits}) == 3
+
+
+@pytest.mark.parametrize("table", ["candidate", "null", "coefficient"])
+@pytest.mark.parametrize("reference_id", ["another_ROI_reference", ""])
+def test_mismatched_roi_dependent_reference_is_rejected(saved_runs, table, reference_id):
+    add_roi_dependent_null_references(saved_runs)
+    if table == "coefficient":
+        rows = saved_runs.coefficients
+        path = saved_runs.lmm_dir / "coefficients.csv"
+        row = rows[0]
+    else:
+        rows = saved_runs.comparisons
+        path = saved_runs.lmm_dir / "aic/comparisons.csv"
+        row = next(row for row in rows if row["is_null"] == ("True" if table == "null" else "False"))
+    row["null_reference_id"] = reference_id
+    write_csv(path, rows)
+    with pytest.raises(ValueError, match="null reference"):
+        build(saved_runs)
+
+
 def test_unavailable_coefficient_nan_metadata_uses_saved_model_descriptors(saved_runs):
     fits = saved_runs.fits
     fits[2].update(full_formula="NaN", inference_method="asymptotic_normal_wald",

@@ -23,6 +23,9 @@ SEX_EFFECT="${SEX_EFFECT:-fixed}"
 LINK_FUNCTIONS="${LINK_FUNCTIONS-identity}"
 GLOBAL_FIELD_NORMALIZATION="${GLOBAL_FIELD_NORMALIZATION-as-is}"
 MODEL_COMPARISON="${MODEL_COMPARISON:-none}"
+COMPARISON_BLOCK="${COMPARISON_BLOCK:-}"
+COMPARISON_AGE_VIEW="${COMPARISON_AGE_VIEW:-}"
+INTERACTION_NULL_FORMULA="${INTERACTION_NULL_FORMULA:-}"
 FORMULA="${FORMULA:-}"
 NULL_FORMULA="${NULL_FORMULA:-}"
 FIXED_FORMULA="${FIXED_FORMULA:-}"
@@ -59,7 +62,22 @@ export MASTERS_TSV
 mapfile -t MASTERS <<< "$MASTER_ROWS"
 echo "Master registry: $MASTERS_TSV (${#MASTERS[@]} analyses)"
 case "$SEX_EFFECT" in fixed|random|both) ;; *) echo 'SEX_EFFECT must be fixed, random, or both.' >&2; exit 1 ;; esac
-case "$MODEL_COMPARISON" in none|auto) ;; *) echo 'MODEL_COMPARISON must be none or auto.' >&2; exit 2 ;; esac
+case "$MODEL_COMPARISON" in none|auto|partial_f) ;; *) echo 'MODEL_COMPARISON must be none, auto, or partial_f.' >&2; exit 2 ;; esac
+ANALYSIS_SUFFIX=""
+if [[ "$MODEL_COMPARISON" == partial_f ]]; then
+    [[ "$SEX_EFFECT" == fixed && "$LINK_FUNCTIONS" == identity ]] || {
+        echo 'partial_f requires SEX_EFFECT=fixed and LINK_FUNCTIONS=identity.' >&2; exit 2;
+    }
+    case "$COMPARISON_BLOCK" in efield|dosage|electrode_placement) ;; *) echo 'partial_f requires COMPARISON_BLOCK=efield, dosage, or electrode_placement.' >&2; exit 2 ;; esac
+    case "$COMPARISON_AGE_VIEW" in standard|binned) ;; *) echo 'partial_f requires COMPARISON_AGE_VIEW=standard or binned.' >&2; exit 2 ;; esac
+    [[ -z "$INTERACTION_NULL_FORMULA" || "$COMPARISON_BLOCK" == efield ]] || {
+        echo 'INTERACTION_NULL_FORMULA is supported only for COMPARISON_BLOCK=efield.' >&2; exit 2;
+    }
+    ANALYSIS_SUFFIX="_fscore_${COMPARISON_BLOCK}_${COMPARISON_AGE_VIEW}"
+elif [[ -n "$COMPARISON_BLOCK$COMPARISON_AGE_VIEW$INTERACTION_NULL_FORMULA" ]]; then
+    echo 'F-score comparison metadata requires MODEL_COMPARISON=partial_f.' >&2
+    exit 2
+fi
 case "$GLOBAL_FIELD_NORMALIZATION" in
     as-is|raw|normalized) NORMALIZATIONS=("$GLOBAL_FIELD_NORMALIZATION") ;;
     both) NORMALIZATIONS=(raw normalized) ;;
@@ -81,6 +99,7 @@ for row in "${MASTERS[@]}"; do
         analysis="$name"
         [[ "$normalization" == as-is ]] || analysis="${analysis}_${normalization}"
         [[ "$link" == identity ]] || analysis="${analysis}_log"
+        analysis="${analysis}${ANALYSIS_SUFFIX}"
         [[ -z "${ANALYSIS_NAMES[$analysis]:-}" ]] || { echo "Analysis name collision: $analysis" >&2; exit 2; }
         ANALYSIS_NAMES[$analysis]=1
         ANALYSES+=("$analysis"$'\t'"$atlas"$'\t'"$statistic"$'\t'"$master"$'\t'"$link"$'\t'"$normalization")
@@ -115,6 +134,12 @@ COMMON_ARGS=(--field-name "$FIELD_NAME" --sex-effect "$SEX_EFFECT" --missing "$M
 if [[ "$MODEL_COMPARISON" != none ]]; then
     COMMON_ARGS+=(--model-comparison "$MODEL_COMPARISON")
 fi
+if [[ -n "$COMPARISON_BLOCK" ]]; then
+    COMMON_ARGS+=(--comparison-block "$COMPARISON_BLOCK" --comparison-age-view "$COMPARISON_AGE_VIEW")
+fi
+if [[ -n "$INTERACTION_NULL_FORMULA" ]]; then
+    COMMON_ARGS+=(--interaction-null-formula "$INTERACTION_NULL_FORMULA")
+fi
 if [[ -n "$FORMULA" ]]; then
     COMMON_ARGS+=(--formula "$FORMULA" --null-formula "$NULL_FORMULA")
 fi
@@ -138,12 +163,12 @@ for row in "${MASTERS[@]}"; do
     echo "Validating LMM designs for $name (normalization=$normalization): $master"
     if (( MAX_PARALLEL == 1 )); then
         "$ANALYSIS_PYTHON" -B -u "$RUNNER" \
-            --master-path "$master" --analysis-name "$name" --atlas "$atlas" \
+            --master-path "$master" --analysis-name "${name}${ANALYSIS_SUFFIX}" --atlas "$atlas" \
             --link-function "${LINKS[0]}" --global-field-normalization "$normalization" "${COMMON_ARGS[@]}" --dry-run > /dev/null
     else
         srun --exclusive --exact --nodes=1 --ntasks=1 --cpus-per-task=1 --mem=0 \
             "$ANALYSIS_PYTHON" -B -u "$RUNNER" \
-            --master-path "$master" --analysis-name "$name" --atlas "$atlas" \
+            --master-path "$master" --analysis-name "${name}${ANALYSIS_SUFFIX}" --atlas "$atlas" \
             --link-function "${LINKS[0]}" --global-field-normalization "$normalization" "${COMMON_ARGS[@]}" --dry-run > /dev/null &
         PREFLIGHT_PIDS+=("$!")
         if (( ${#PREFLIGHT_PIDS[@]} >= MAX_PARALLEL )); then
@@ -170,7 +195,11 @@ RUN_DIR="$(realpath -- "$RUN_DIR")"
 export RESULTS_DIR="$RUN_DIR"
 cp -- "$MASTERS_TSV" "$RUN_DIR/input_masters.tsv"
 printf 'analysis\tatlas\troi_statistic\tmaster_path\n' > "$RUN_DIR/masters.tsv"
-printf 'analysis\tatlas\troi_statistic\tglobal_field_normalization\tlink_function\tdistribution_family\tmaster_path\n' > "$RUN_DIR/analyses.tsv"
+if [[ -n "$COMPARISON_BLOCK" ]]; then
+    printf 'analysis\tatlas\troi_statistic\tglobal_field_normalization\tlink_function\tdistribution_family\tmaster_path\tcomparison_block\tcomparison_age_view\n' > "$RUN_DIR/analyses.tsv"
+else
+    printf 'analysis\tatlas\troi_statistic\tglobal_field_normalization\tlink_function\tdistribution_family\tmaster_path\n' > "$RUN_DIR/analyses.tsv"
+fi
 
 # Save the full validated registry before starting any analysis processes.
 for row in "${MASTERS[@]}"; do
@@ -179,7 +208,11 @@ for row in "${MASTERS[@]}"; do
 done
 for row in "${ANALYSES[@]}"; do
     IFS=$'\t' read -r name atlas statistic master link normalization <<< "$row"
-    printf '%s\t%s\t%s\t%s\t%s\tgaussian\t%s\n' "$name" "$atlas" "$statistic" "$normalization" "$link" "$master" >> "$RUN_DIR/analyses.tsv"
+    if [[ -n "$COMPARISON_BLOCK" ]]; then
+        printf '%s\t%s\t%s\t%s\t%s\tgaussian\t%s\t%s\t%s\n' "$name" "$atlas" "$statistic" "$normalization" "$link" "$master" "$COMPARISON_BLOCK" "$COMPARISON_AGE_VIEW" >> "$RUN_DIR/analyses.tsv"
+    else
+        printf '%s\t%s\t%s\t%s\t%s\tgaussian\t%s\n' "$name" "$atlas" "$statistic" "$normalization" "$link" "$master" >> "$RUN_DIR/analyses.tsv"
+    fi
 done
 
 if (( MAX_PARALLEL > 1 )); then

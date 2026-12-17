@@ -77,6 +77,25 @@ class TestGroupedRunLayout(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_output_path(self.root / "lmm/run/pca_raw/output.csv", name)
 
+    def test_shared_run_layout_rejects_roi_dependent_null_formulas(self):
+        for predictor in ("E", "E_x_ef_sf", "E:ef_sf", "Q('E')"):
+            settings = {
+                "formula": "cgi_change ~ E + E_x_ef_sf + age + C(sex)",
+                "null_formula": f"cgi_change ~ {predictor} + age + C(sex)",
+            }
+            with self.subTest(predictor=predictor), self.assertRaisesRegex(
+                    ValueError, "Generic shared nulls.*staged HCP workflow"):
+                run_configuration("fixed", settings)
+        self.assertFalse(self.root.exists())
+
+    def test_shared_run_layout_keeps_clinical_only_custom_nulls(self):
+        settings = {"formula": "cgi_change ~ E + age + C(sex)",
+                    "null_formula": "cgi_change ~ age + C(sex)"}
+        config = run_configuration("fixed", settings)
+        self.assertEqual(config["null_formula"], settings["null_formula"])
+        self.assertEqual(config["feature_formula"], settings["formula"])
+        self.assertFalse(self.root.exists())
+
     def test_cli_selects_sex_effect_and_normalizes_output_component(self):
         args = parse_args(["--master-path", "master.csv", "--feature-type", "roi",
                            "--analysis-name", "fixed_run", "--output-component", "roi_raw",
