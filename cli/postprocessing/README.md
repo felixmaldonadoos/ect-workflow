@@ -1,5 +1,11 @@
 # Correlations from prepared wide masters
 
+Global-field normalization is available through
+`--global-field-normalization as-is|raw|normalized`; `as-is` preserves saved
+values by default. The batch runner also accepts
+`GLOBAL_FIELD_NORMALIZATION=both` to compare original and normalized fields.
+See [normalization behavior and references](../../docs/ROI_STATISTICS.md#global-field-normalization-at-analysis-time).
+
 To review saved Spearman and regression runs together, use
 [`report.py`](report.py). It generates an offline HTML report and consolidated
 CSVs without fitting models or changing source results. See
@@ -196,8 +202,10 @@ one numerical-library thread. Logs default to
 
 ## Export a saved Spearman batch to NIfTI
 
-`spearman_to_nifti.py` reads a saved batch's `input_masters.tsv`, `masters.tsv`,
-completed analysis manifests, and `spearman.csv` files. It paints each saved
+`spearman_to_nifti.py` validates a saved batch's `input_masters.tsv` and
+source-only `masters.tsv`, then uses `analyses.tsv` when present to locate the
+expanded result directories. Older batches use `masters.tsv` directly. It
+reads completed analysis manifests and `spearman.csv` files and paints each saved
 signed `rho` onto the corresponding Yeo label, HCP parcel, or HCP cortex group.
 It does not reopen clinical masters or recalculate correlations.
 
@@ -224,6 +232,13 @@ and percentile analyses remain separate:
 <run>/mri/<atlas>_<roi_statistic>_<asf>_<model>_<step>_<threshold>_<raw|scaled>.nii.gz
 <run>/mri/hcp_parcel_mean_asf_5_skin_double_step_0_80_raw.nii.gz
 ```
+
+Explicit global-field modes add `_raw` or `_normalized` after the ROI
+statistic, independently of the final stimulation value family. For example,
+`hcp_parcel_mean_normalized_asf_5_skin_double_step_0_80_scaled.nii.gz` contains
+saved correlations of globally normalized, stimulation-scaled ROI values.
+`as-is` retains the existing filenames. The export manifest records the
+analysis mode and saved effective normalization metadata.
 
 The example batch produces 216 volumes: nine atlas/statistic analyses,
 12 configurations each, and two value families. Maps are 3D float32, contain

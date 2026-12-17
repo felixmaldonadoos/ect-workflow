@@ -187,6 +187,108 @@ def test_normalized_master_keeps_brain_metadata_and_scales_each_feature_once():
     pd.testing.assert_frame_equal(master, original)
 
 
+def test_global_field_normalization_preserves_alignment_source_values_and_cohort_identity():
+    master = clinical_master()
+    master["magnE_mean_brain_mean"] = np.linspace(20, 100, len(master))
+    original = master.copy(deep=True)
+    raw = adapt_hcp_master(master, all_datasets=True)
+    normalized = adapt_hcp_master(
+        master, all_datasets=True, global_field_normalization="normalized", features=["lh.V1"],
+    )
+    assert normalized.master.normed_global_field.eq(True).all()
+    assert normalized.master.normalization_method.eq("divide").all()
+    assert normalized.master.normalization_column.eq("magnE_mean_brain_mean").all()
+    assert normalized.master.source_normalization_method.eq("none").all()
+    np.testing.assert_array_equal(normalized.master["magnE_mean_rh.V1"], master["magnE_mean_rh.V1"])
+    np.testing.assert_array_equal(normalized.master["magnE_mean_scaled_lh.V1"], master["magnE_mean_scaled_lh.V1"])
+    for before, after in zip(raw.configurations, normalized.configurations):
+        assert before.cohort_sha256 == after.cohort_sha256
+        assert bool(after.identity["normed_global_field"]) is True
+        assert after.identity["normalization_column"] == "magnE_mean_brain_mean"
+        expected = before.frame["magnE_mean_lh.V1"] / before.frame.magnE_mean_brain_mean
+        data = feature_frame(after.frame, "lh.V1", "magnE_mean_lh.V1")
+        np.testing.assert_allclose(data.E, expected)
+        np.testing.assert_allclose(data.E_x_ef_sf, expected * before.frame.ef_sf)
+        np.testing.assert_array_equal(data.full_file_path, before.frame.full_file_path)
+    pd.testing.assert_frame_equal(master, original)
+
+
+def test_explicit_normalization_reuses_matching_pre_normalized_master_and_rejects_raw():
+    master = clinical_master(all_configurations=False)
+    master["magnE_mean_brain_mean"] = np.linspace(20, 100, len(master))
+    master["normalization_method"] = "divide"
+    master["normalization_column"] = "magnE_mean_brain_mean"
+    for column in ("magnE_mean_lh.V1", "magnE_mean_rh.V1"):
+        master[column] /= master.magnE_mean_brain_mean
+    prepared = adapt_hcp_master(master, all_datasets=True, global_field_normalization="normalized")
+    for column in prepared.features.values():
+        np.testing.assert_array_equal(prepared.master[column], master[column])
+    with pytest.raises(ValueError, match="raw|normalized"):
+        adapt_hcp_master(master, all_datasets=True, global_field_normalization="raw")
+
+
+def test_mixed_source_normalization_is_rejected_before_duplicate_course_checks():
+    master = clinical_master(all_configurations=False)
+    master["normalization_method"] = "none"
+    duplicate = master.iloc[[0]].assign(normalization_method="divide", normalization_column="magnE_mean_brain_mean")
+    with pytest.raises(ValueError, match="consistent source normalization"):
+        adapt_hcp_master(pd.concat([master, duplicate], ignore_index=True), all_datasets=True)
+
+
+@pytest.mark.parametrize("link", ["identity", "log"])
+def test_normalization_is_frozen_once_and_exported_for_both_model_backends(tmp_path, monkeypatch, link):
+    from series_models import hcp_adapter, hcp_aic
+
+    # Log-backend numerics have dedicated tests. Its preparation verifies the
+    # same frozen predictor path without repeating adaptive-quadrature fits.
+    args, master = install_inputs(tmp_path, monkeypatch, both=True, small=True, prepare_only=link == "log")
+    master["magnE_mean_brain_mean"] = np.linspace(40, 80, len(master))
+    master.to_csv(args.master_path, index=False)
+    source_contents = args.master_path.read_bytes()
+    args.global_field_normalization = "normalized"
+    args.link_function = link
+    monkeypatch.setattr(hcp_aic, "save_hcp_aic_plots", lambda *args, **kwargs: [])
+    manifest = hcp_workflow.prepare_run(args)
+    assert manifest["normed_global_field"] is True
+    assert manifest["global_field_normalization"] == "normalized"
+    root = hcp_workflow.run_root(args.analysis_name)
+    for entry in manifest["configurations"]:
+        frozen = hcp_workflow._read_config(root, entry, manifest["cohort_options"])
+        source = master.sort_values(["person_id", "series_num"]).reset_index(drop=True)
+        np.testing.assert_allclose(frozen["magnE_mean_lh.V1"], source["magnE_mean_lh.V1"] / source.magnE_mean_brain_mean)
+    if args.prepare_only:
+        designs = pd.read_csv(root / "design_status.csv")
+        assert set(designs.sex_effect_choice) == {"fixed", "random"}
+        assert designs.normed_global_field.eq(True).all()
+        assert args.master_path.read_bytes() == source_contents
+        return
+    monkeypatch.setattr(hcp_adapter, "normalize_global_field", Mock(side_effect=AssertionError("Normalization must happen only during preparation")))
+    for task in manifest["tasks"]:
+        hcp_workflow.fit_task(args.analysis_name, task["task_id"])
+    summary = hcp_workflow.finalize_run(args.analysis_name)
+    assert summary["normed_global_field"] is True
+    for filename in ("design_status.csv", "fit_status.csv", "coefficients.csv", "null_results.csv", "aic/comparisons.csv"):
+        table = pd.read_csv(root / filename)
+        assert table.normed_global_field.eq(True).all(), filename
+        assert table.normalization_column.eq("magnE_mean_brain_mean").all(), filename
+    assert args.master_path.read_bytes() == source_contents
+
+
+def test_changed_normalization_policy_is_rejected_before_fitting(tmp_path, monkeypatch):
+    args, master = install_inputs(tmp_path, monkeypatch, small=True)
+    master["magnE_mean_brain_mean"] = np.linspace(40, 80, len(master))
+    master.to_csv(args.master_path, index=False)
+    args.global_field_normalization = "normalized"
+    hcp_workflow.prepare_run(args)
+    root = hcp_workflow.run_root(args.analysis_name)
+    manifest = json.loads((root / "run.json").read_text())
+    manifest["global_field_normalization"] = "raw"
+    (root / "run.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="normalization"):
+        hcp_workflow.fit_task(args.analysis_name, 0)
+    assert not (root / "fits").exists()
+
+
 def test_adapter_rejects_ambiguous_courses_inconsistent_covariates_and_missing_values():
     master = clinical_master()
     with pytest.raises(ValueError, match="Duplicate treatment series"):

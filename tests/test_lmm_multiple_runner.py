@@ -323,9 +323,10 @@ def test_worker_failure_propagates_after_waiting_for_active_outer_steps(multiple
     assert "complete:" not in completed.stdout.lower()
 
 
-def test_real_single_master_formula_uses_frozen_fixed_fit_and_report(tmp_path):
+@pytest.mark.parametrize("normalization", ["as-is", "normalized"])
+def test_real_single_master_formula_uses_frozen_fixed_fit_and_report(tmp_path, normalization):
     master = tmp_path / "saved master.csv"
-    clinical_master(all_configurations=False).assign(roi_statistic="mean").to_csv(master, index=False)
+    clinical_master(all_configurations=False).assign(roi_statistic="mean", magnE_mean_brain_mean=10.0).to_csv(master, index=False)
     registry = tmp_path / "masters.tsv"
     registry.write_text(f"atlas\troi_statistic\tmaster_path\nhcp_parcel\tmean\t{master}\n")
     config = tmp_path / "formulas.json"
@@ -337,7 +338,7 @@ def test_real_single_master_formula_uses_frozen_fixed_fit_and_report(tmp_path):
     results = tmp_path / "results"
     environment = {**os.environ, "ECT_WORKFLOW_ROOT": str(ROOT), "SIMNIBS_PYTHON": sys.executable,
                    "RESULTS_ROOT": str(results), "SEX_EFFECT": "both", "LINK_FUNCTIONS": "identity",
-                   "FIELD_NAME": "magnE_mean",
+                   "FIELD_NAME": "magnE_mean", "GLOBAL_FIELD_NORMALIZATION": normalization,
                    "SLURM_NTASKS": "1", "SLURM_JOB_ID": "tiny_test", "PYTHONDONTWRITEBYTECODE": "1",
                    "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MPLBACKEND": "Agg"}
     completed = subprocess.run(["bash", str(SCRIPT), str(registry), "--config", str(config)],
@@ -346,11 +347,14 @@ def test_real_single_master_formula_uses_frozen_fixed_fit_and_report(tmp_path):
     batches = list(results.glob("lmm_multiple_*"))
     assert len(batches) == 1
     batch = batches[0]
-    run = batch / "lmm/hcp_parcel_mean_tiny"
+    suffix = "" if normalization == "as-is" else "_normalized"
+    run = batch / f"lmm/hcp_parcel_mean_tiny{suffix}"
     manifest = json.loads((run / "run.json").read_text())
     assert len(manifest["tasks"]) == 1 and manifest["sex_effects"] == ["fixed"]
     assert json.loads((run / "summary.json").read_text())["status"] == "complete"
-    assert pd.read_csv(run / "fit_status.csv").status.eq("ok").all()
+    statuses = pd.read_csv(run / "fit_status.csv")
+    assert statuses.status.eq("ok").all()
+    assert statuses.normed_global_field.eq(normalization == "normalized").all()
     assert (run / "runtime/cli/hcp/lmm.py").is_file()
     report = tmp_path / "report"
     rendered = subprocess.run([sys.executable, "-B", str(ROOT / "cli/postprocessing/report.py"),
@@ -360,3 +364,59 @@ def test_real_single_master_formula_uses_frozen_fixed_fit_and_report(tmp_path):
     report_manifest = json.loads((report / "manifest.json").read_text())
     assert report_manifest["counts"]["lmm_fit_rows"] == 2
     assert (report / "index.html").is_file()
+
+
+def test_global_field_mode_precedence_and_batch_product(batch_driver, multiple_launcher, formula_config):
+    fixture = multiple_launcher
+    for path in fixture.masters.values():
+        table = pd.read_csv(path)
+        table["magnE_mean_brain_mean"] = 10.0
+        table.to_csv(path, index=False)
+    content = formula_config.content
+    content["global_field_normalization"] = "normalized"
+    content["experiments"][1]["global_field_normalization"] = "as-is"
+    formula_config.path.write_text(json.dumps(content))
+    shared = _plan(batch_driver, fixture, formula_config, {"GLOBAL_FIELD_NORMALIZATION": None})
+    assert [item["global_field_normalization"] for item in shared["analyses"]] == ["normalized", "as-is"] * 3
+    result = _plan(batch_driver, fixture, formula_config, {
+        "GLOBAL_FIELD_NORMALIZATION": "both", "LINK_FUNCTIONS": "identity log",
+    })
+    assert result["n_masters"] == 3 and result["n_analyses"] == 18
+    for item in result["analyses"]:
+        mode = item["global_field_normalization"]
+        arguments = item["arguments"]
+        assert arguments[arguments.index("--global-field-normalization") + 1] == mode
+        prefix = f"{item['atlas']}_mean_{item['formula_name']}"
+        expected = prefix + ("" if mode == "as-is" else f"_{mode}")
+        if item["link_function"] == "log":
+            expected += "_log"
+        assert item["analysis"] == expected
+
+
+def test_same_formula_can_compare_distinct_global_field_representations(batch_driver, multiple_launcher, formula_config):
+    content = formula_config.content
+    original = deepcopy(content["experiments"][0])
+    original.update(sex_effect="fixed", global_field_normalization="raw")
+    normalized = {**original, "name": "relative", "global_field_normalization": "normalized"}
+    content["experiments"] = [original, normalized]
+    for path in multiple_launcher.masters.values():
+        table = pd.read_csv(path).assign(magnE_mean_brain_mean=10.0)
+        table.to_csv(path, index=False)
+    formula_config.path.write_text(json.dumps(content))
+    result = _plan(batch_driver, multiple_launcher, formula_config)
+    assert result["n_analyses"] == 6
+    assert {item["global_field_normalization"] for item in result["analyses"]} == {"raw", "normalized"}
+
+
+@pytest.mark.parametrize("where", ["shared", "experiment", "environment"])
+def test_invalid_global_field_normalization_rejected_before_batch(batch_driver, multiple_launcher, formula_config, where):
+    environment = {}
+    if where == "environment":
+        environment["GLOBAL_FIELD_NORMALIZATION"] = "unsupported"
+    else:
+        target = formula_config.content if where == "shared" else formula_config.content["experiments"][0]
+        target["global_field_normalization"] = "unsupported"
+    formula_config.path.write_text(json.dumps(formula_config.content))
+    with pytest.raises(ValueError, match="global_field_normalization"):
+        _plan(batch_driver, multiple_launcher, formula_config, environment)
+    assert not Path(multiple_launcher.environment["RESULTS_ROOT"]).exists()

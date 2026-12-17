@@ -13,6 +13,7 @@ from datetime import datetime
 from hashlib import sha256
 import html
 import importlib.util
+from itertools import chain
 import json
 import math
 from os import PathLike
@@ -22,7 +23,9 @@ from statistics import median
 from zoneinfo import ZoneInfo
 
 
-CONFIG = ("asf", "dataset_root", "normalization_method", "normalization_column", "model_type_dir", "step", "threshold", "field_name")
+NORMALIZATION_FIELDS = ("normalization_method", "normalization_column", "normed_global_field")
+HTML_CHUNK_BYTES = 4 * 1024 * 1024
+CONFIG = ("asf", "dataset_root", *NORMALIZATION_FIELDS, "model_type_dir", "step", "threshold", "field_name")
 FIT_KEY = ("configuration_id", "sex_effect_choice", "feature_id", "model_id")
 MODEL_FIELDS = ("link_function", "distribution_family", "fit_backend", "backend_version", "estimation_convention",
                 "coefficient_scale", "inference_method")
@@ -117,11 +120,105 @@ def _write_csv(path, rows):
                              else value for key, value in row.items()})
 
 
+def _inline_json(value):
+    # ASCII escapes keep lengths in bytes and prevent HTML script terminators.
+    encoded = json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+    return encoded.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+
+
+def _report_chunks(payload, limit):
+    """Stream newline-delimited [table, record] pairs in bounded ASCII blocks."""
+    parts = []
+    used = 0
+    for table, rows in payload.items():
+        for row in (rows,) if table == "summary" else rows:
+            line = _inline_json((table, row)) + "\n"
+            start = 0
+            while start < len(line):
+                piece = line[start:start + limit - used]
+                parts.append(piece)
+                start += len(piece)
+                used += len(piece)
+                if used == limit:
+                    yield "".join(parts)
+                    parts = []
+                    used = 0
+    if parts:
+        yield "".join(parts)
+
+
+def _write_html(path, template, title, payload):
+    before, marker, after = template.partition("__REPORT_SCRIPTS__")
+    if not marker or "__REPORT_TITLE__" not in template:
+        raise ValueError("Report HTML template is missing its data/title placeholders.")
+    chunks = _report_chunks(payload, HTML_CHUNK_BYTES)
+    first = next(chunks)
+    escaped = html.escape(title, quote=True)
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(before.replace("__REPORT_TITLE__", escaped))
+        stream.write('<script id="report-data" type="application/json">')
+        if len(first) < HTML_CHUNK_BYTES:
+            stream.write(_inline_json(payload))
+            stream.write("</script>")
+        else:
+            stream.write('{"format":"report-json-lines-v1"}</script>')
+            for chunk in chain((first,), chunks):
+                stream.write('\n<script class="report-chunk" type="text/plain">')
+                stream.write(chunk)
+                stream.write("</script>")
+        stream.write(after.replace("__REPORT_TITLE__", escaped))
+
+
 def _saved_text(value):
     """Treat explicit numeric CSV missing markers as absent optional metadata."""
     if value is None or str(value) in ("", "NaN", "nan"):
         return None
     return str(value)
+
+
+def _normalization_metadata(raw, registry, manifest, *, fit=None):
+    """Resolve saved effective normalization without reading source masters.
+
+    Older tables may describe division without naming its divisor. Keep those
+    flags unknown rather than interpreting missing metadata as an unscaled field.
+    """
+    sources = (raw, fit or {}, manifest, manifest.get("settings", {}), registry)
+    descriptors = {}
+    for name in ("normalization_method", "normalization_column"):
+        values = {_saved_text(source.get(name)) for source in sources}
+        values -= {None, "unknown"}
+        if len(values) > 1:
+            raise ValueError(f"Conflicting saved {name} metadata: {sorted(values)}")
+        descriptors[name] = next(iter(values), "unknown" if name == "normalization_method" else "")
+    flags = set()
+    for source in sources:
+        saved = _saved_text(source.get("normed_global_field"))
+        if saved is None:
+            continue
+        flag = boolean(saved)
+        if flag is None:
+            raise ValueError(f"Invalid saved normed_global_field flag: {saved!r}")
+        flags.add(flag)
+    if len(flags) > 1:
+        raise ValueError("Conflicting saved normed_global_field flags")
+    # Explicit custom predictors can intentionally span source field_name rows.
+    # The requested analysis field determines their normalization divisor.
+    field_sources = (manifest.get("settings", {}), manifest.get("arguments", {}), *sources)
+    field = next((_saved_text(source.get("field_name")) for source in field_sources
+                  if _saved_text(source.get("field_name"))), None)
+    method, column = descriptors["normalization_method"], descriptors["normalization_column"]
+    inferred = None
+    if method == "none":
+        inferred = False
+    elif column and field:
+        if column != f"{field}_brain_mean":
+            inferred = False
+        elif method == "divide":
+            inferred = True
+    if flags and inferred is not None and next(iter(flags)) != inferred:
+        raise ValueError("Saved normed_global_field flag conflicts with normalization method/divisor")
+    descriptors["normed_global_field"] = next(iter(flags), inferred)
+    return descriptors
 
 
 def _model_metadata(raw, registry, manifest, *, fit=None, null=False):
@@ -259,7 +356,7 @@ class _Reader:
         marker = "spearman.csv" if kind == "spearman" else "fit_status.csv"
         if not root.is_dir():
             raise ValueError(f"{kind} run directory does not exist: {root}")
-        registry = root / "analyses.tsv" if kind == "lmm" and (root / "analyses.tsv").is_file() else root / "masters.tsv"
+        registry = root / "analyses.tsv" if (root / "analyses.tsv").is_file() else root / "masters.tsv"
         if registry.is_file():
             rows = self.csv(registry, "\t")
             for row in rows:
@@ -346,9 +443,9 @@ def _canonical(raw, registry, manifest, kind):
                   roi_level=raw.get("roi_level") or raw.get("feature_roi_level") or "unknown",
                   roi_name=raw.get("feature_roi_name") or raw.get("roi_name") or roi,
                   hemi=raw.get("feature_hemi") or raw.get("hemi") or ("LH" if roi.startswith("lh.") else "RH" if roi.startswith("rh.") else "LR" if roi.startswith("lr.") else ""),
-                  normalization_method=raw.get("normalization_method") or "unknown",
                   outcome=raw.get("y") or outcome or manifest.get("settings", {}).get("outcome") or manifest.get("outcome") or "unknown",
                   n=number(raw.get("n", raw.get("n_series"))), n_people=number(raw.get("n_people")))
+    result.update(_normalization_metadata(raw, registry, manifest))
     result.update({key: raw.get(f"feature_{key}") or raw.get(key) or "" for key in FEATURE_FIELDS})
     result.update({key: number(raw.get(key)) for key in MISSING_COUNTS})
     result.update({key: raw.get(key) or "" for key in COHORT_FIELDS})
@@ -362,6 +459,13 @@ def _describe_source(provenance, rows):
             raise ValueError(f"Multiple {column} values in one saved analysis: {provenance['analysis']}")
         if values:
             provenance[column] = next(iter(values))
+    if rows:
+        provenance.update({name: _same(rows, name) for name in NORMALIZATION_FIELDS})
+        if provenance["normed_global_field"] == "varies":
+            provenance["normed_global_field"] = None
+        descriptors = {_key(row, NORMALIZATION_FIELDS): {name: row.get(name) for name in NORMALIZATION_FIELDS}
+                       for row in rows}
+        provenance["normalization_descriptors"] = [descriptors[key] for key in sorted(descriptors)]
     if provenance["kind"] == "lmm" and rows:
         for column in MODEL_FIELDS:
             provenance[column] = _same(rows, column)
@@ -427,8 +531,10 @@ def _load_lmm(reader, root):
         for line, raw in enumerate(rows, 2):
             if not all(raw.get(key) for key in FIT_KEY[:3]):
                 raise ValueError(f"Missing LMM fit key at {path} row {line}")
+            configuration = configs.get(raw["configuration_id"], {})
             context = {**manifest.get("feature_metadata", {}).get(raw["feature_id"], {}),
-                       **configs.get(raw["configuration_id"], {}), **raw}
+                       **configuration, **raw}
+            context.update(_normalization_metadata(raw, registry, manifest, fit=configuration))
             record = _canonical(context, registry, manifest, "lmm")
             record.update(_model_metadata(raw, registry, manifest))
             record.update({key: number(raw.get(key)) for key in PREDICTION_NUMBERS})
@@ -437,7 +543,7 @@ def _load_lmm(reader, root):
             record.update({key: boolean(raw.get(key)) for key in DIAGNOSTIC_FLAGS})
             record.update({key: raw.get(key) or "" for key in DIAGNOSTIC_TEXT})
             record["prediction_mean_basis"] = raw.get("prediction_mean_basis")
-            record.update(sex_effect_choice=raw.get("sex_effect_choice", ""),
+            record.update(configuration_id=raw["configuration_id"], sex_effect_choice=raw.get("sex_effect_choice", ""),
                           status=raw.get("status", "unknown"), converged=boolean(raw.get("converged")),
                           error=raw.get("error", ""), warnings=raw.get("warnings", ""),
                           source_table=str(path), source_row=line, terms={},
@@ -458,6 +564,7 @@ def _load_lmm(reader, root):
                     raise ValueError(f"Coefficient has no matching LMM fit: {coef_path} row {line}")
                 model_metadata = _model_metadata(raw, registry, manifest, fit=fit)
                 formula_metadata = _formula_metadata(raw, registry, manifest, fit=fit)
+                normalization_metadata = _normalization_metadata(raw, registry, manifest, fit=fit)
                 term = raw.get("term")
                 if not term:
                     raise ValueError(f"Missing coefficient term at {coef_path} row {line}")
@@ -470,7 +577,7 @@ def _load_lmm(reader, root):
                 else:
                     reader.warnings.append(f"{registry['analysis']}/{fit['roi']}: coefficient row attached to invalid fit; excluded from inference.")
                 full_coefs.append({**raw, **{key: fit[key] for key in VIEW_FIELDS if key not in ("source_table", "source_row")},
-                                   **model_metadata, **formula_metadata, **values, "term": term, "fit_status": fit["status"],
+                                   **model_metadata, **formula_metadata, **normalization_metadata, **values, "term": term, "fit_status": fit["status"],
                                    "source_table": str(coef_path), "source_row": line})
         else:
             reader.warnings.append(f"lmm/{registry['analysis']}: final coefficients.csv is missing.")
@@ -487,11 +594,15 @@ def _load_lmm(reader, root):
                 reference = fit if not is_null else next((
                     row for row in by_key.values()
                     if row["sex_effect_choice"] == raw.get("sex_effect_choice")
+                    and row["configuration_id"] == raw.get("configuration_id")
                     and (not raw.get("cohort_sha256") or row["cohort_sha256"] == raw["cohort_sha256"])
                 ), None)
                 model_metadata = _model_metadata(raw, registry, manifest, fit=reference, null=is_null)
                 formula_metadata = _formula_metadata(raw, registry, manifest, fit=reference, null=is_null)
-                full_aic.append({**raw, **model_metadata, **formula_metadata, "analysis": registry["analysis"], "atlas": provenance["atlas"],
+                normalization_metadata = _normalization_metadata(
+                    raw, registry, manifest, fit=reference or configs.get(raw.get("configuration_id"), {}))
+                full_aic.append({**raw, **model_metadata, **formula_metadata, **normalization_metadata,
+                                 "analysis": registry["analysis"], "atlas": provenance["atlas"],
                                  "source_table": str(aic_path), "source_row": line})
                 if is_null:
                     continue
@@ -527,16 +638,21 @@ def _pair_sources(reader, spear, lmm):
     metadata = defaultdict(set)
     dimensions = ("atlas", "roi_statistic", "roi", "asf", "dataset_root", "model_type_dir", "step", "threshold", "field_name")
     for row in spear:
-        metadata[_key(row, dimensions)].add((row["roi_level"], row["normalization_method"], row["normalization_column"], row["roi_name"], row["hemi"]))
+        metadata[_key(row, dimensions)].add((row["roi_level"], row["normalization_method"], row["normalization_column"],
+                                             row["normed_global_field"], row["roi_name"], row["hemi"]))
     for row in lmm:
         labels = metadata.get(_key(row, dimensions), set())
+        # A matching source hash does not imply matching analysis-time field
+        # transformations. Only enrich from compatible saved normalization.
+        labels = {label for label in labels
+                  if (row["normalization_method"] == "unknown" or row["normalization_method"] == label[1])
+                  and (not row["normalization_column"] or row["normalization_column"] == label[2])
+                  and (row["normed_global_field"] is None or row["normed_global_field"] == label[3])}
+        labels = {(label[0], label[4], label[5]) for label in labels}
         if row["analysis"] in matches and len(labels) == 1:
-            level, normalization, normalization_column, name, hemi = next(iter(labels))
+            level, name, hemi = next(iter(labels))
             if row["roi_level"] == "unknown":
                 row["roi_level"] = level
-            if row["normalization_method"] == "unknown":
-                row["normalization_method"] = normalization
-                row["normalization_column"] = normalization_column
             row.update(roi_name=name, hemi=hemi)
 
 
@@ -565,9 +681,10 @@ def _same(rows, key):
 def _overview(spear, lmm, provenance, alpha):
     groups = defaultdict(list)
     for row in spear:
-        groups[("spearman", row["analysis"], "", "", "", "")].append(row)
+        groups[("spearman", row["analysis"], "", "", "", "", *_key(row, NORMALIZATION_FIELDS))].append(row)
     for row in lmm:
-        groups[("lmm", row["analysis"], row["sex_effect_choice"], *_key(row, MODEL_DIMENSIONS))].append(row)
+        groups[("lmm", row["analysis"], row["sex_effect_choice"], *_key(row, MODEL_DIMENSIONS),
+                *_key(row, NORMALIZATION_FIELDS))].append(row)
     result = []
     for (kind, analysis, sex, *_), rows in sorted(groups.items()):
         first = rows[0]
@@ -577,6 +694,7 @@ def _overview(spear, lmm, provenance, alpha):
         result.append({"kind": kind, "analysis": analysis, "atlas": first["atlas"], "roi_statistic": first["roi_statistic"],
                        **{key: first.get(key, "") for key in MODEL_FIELDS},
                        **{key: first.get(key, "") for key in FORMULA_FIELDS},
+                       **{key: first.get(key) for key in NORMALIZATION_FIELDS},
                        "sex_effect_choice": sex, "n_results": len(rows), "n_valid": sum(valid(r) for r in rows),
                        "significance_term": "rho" if kind == "spearman" else "E",
                        "n_failed": sum(not valid(r) for r in rows),
@@ -594,7 +712,7 @@ def _overview(spear, lmm, provenance, alpha):
 
 
 def _stability(spear, lmm, alpha):
-    dimensions = ("atlas", "roi_level", "roi", "field_name", "outcome", "asf", "normalization_method", "normalization_column", "dataset_root", *MODEL_DIMENSIONS, "full_formula", "null_formula")
+    dimensions = ("atlas", "roi_level", "roi", "field_name", "outcome", "asf", *NORMALIZATION_FIELDS, "dataset_root", *MODEL_DIMENSIONS, "full_formula", "null_formula")
     groups = defaultdict(list)
     for row in spear:
         groups[("spearman", *(_key(row, dimensions)), row["value_type"], "", "rho")].append((row, row["rho"], row["p_value"]))
@@ -612,6 +730,7 @@ def _stability(spear, lmm, alpha):
         positive = sum(value > 0 for value in effects)
         negative = sum(value < 0 for value in effects)
         result.append({**dict(zip(("kind", *dimensions, "value_type", "sex_effect_choice", "term"), key)),
+                       "normed_global_field": items[0][0].get("normed_global_field"),
                        "formula_name": _same([row for row, _, _ in items], "formula_name") or "",
                        "n_configurations": len(items), "n_statistics": len({r["roi_statistic"] for r, _, _ in items}),
                        "n_valid": len(effects), "n_unavailable": len(items) - len(effects),
@@ -704,11 +823,11 @@ def build_report(spearman_run, lmm_run, output_dir, alpha=.05, fdr_method="none"
                 coefficient["q_value"] = lookup.get((fit["analysis"], *_key(raw, FIT_KEY), term))
     enriched = {}
     for raw, fit in zip(full_fits, lmm):
-        raw.update({key: fit.get(key) for key in ("roi_level", "roi_name", "normalization_method", "normalization_column", "aic_eligible", "aic_provisional", "aic_comparison_available", "delta_aic_vs_null")})
+        raw.update({key: fit.get(key) for key in ("roi_level", "roi_name", *NORMALIZATION_FIELDS, "aic_eligible", "aic_provisional", "aic_comparison_available", "delta_aic_vs_null")})
         enriched[(raw["analysis"], *_key(raw, FIT_KEY))] = fit
     for row in coefs:
         fit = enriched[(row["analysis"], *_key(row, FIT_KEY))]
-        row.update({key: fit[key] for key in ("roi_level", "roi_name", "normalization_method", "normalization_column", "hemi")})
+        row.update({key: fit[key] for key in ("roi_level", "roi_name", *NORMALIZATION_FIELDS, "hemi")})
     failed = sum(row["status"] != "ok" for row in lmm)
     inference_diagnostics = _inference_diagnostics(lmm)
     reason_groups = defaultdict(int)
@@ -751,17 +870,12 @@ def build_report(spearman_run, lmm_run, output_dir, alpha=.05, fdr_method="none"
     payload = {"summary": summary, "overview": overview, "provenance": reader.provenance, "spearman": compact_spear, "lmm": compact_lmm}
     template_path = Path(__file__).with_name("report_template.html")
     template = template_path.read_text(encoding="utf-8")
-    if "__REPORT_DATA__" not in template or "__REPORT_TITLE__" not in template:
-        raise ValueError("Report HTML template is missing its data/title placeholders.")
-    encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-    encoded = encoded.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
-    rendered = template.replace("__REPORT_TITLE__", html.escape(title, quote=True)).replace("__REPORT_DATA__", encoded)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.mkdir(exist_ok=False)
     for name, rows in (("spearman", full_spear), ("lmm_fits", full_fits), ("lmm_coefficients", coefs), ("lmm_aic", aic),
                        ("overview", overview), ("roi_stability", stability), ("provenance", reader.provenance)):
         _write_csv(output / f"{name}.csv", rows)
-    (output / "index.html").write_text(rendered, encoding="utf-8")
+    _write_html(output / "index.html", template, title, payload)
     pdf_info = None
     if pdf:
         from .analysis_report_pdf import write_pdf

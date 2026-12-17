@@ -104,17 +104,19 @@ def append_measurements(clinical, qoi, labels, *, field_name="magnE_mean"):
                     if not equal:
                         raise ValueError(f"Saved simulation assignment disagrees on {left_name}.")
     raw_names = {roi: f"{field_name}_{roi}" for roi in rois}
-    generated = {*raw_names.values(), *(f"{field_name}_scaled_{roi}" for roi in rois), *DESCRIPTORS, "field_name"}
+    brain_column = f"{field_name}_brain_mean"
+    generated = {*raw_names.values(), *(f"{field_name}_scaled_{roi}" for roi in rois), *DESCRIPTORS, "field_name", brain_column}
     if conflict := generated.intersection(clinical.columns):
         raise ValueError(f"Clinical input contains generated ROI/atlas columns: {sorted(conflict)}")
-    values = qoi[["simulation_id", *rois]].copy()
+    global_columns = ["volume_mean"] if "volume_mean" in qoi else []
+    values = qoi[["simulation_id", *rois, *global_columns]].copy()
     for roi in rois:
         values[roi] = pd.to_numeric(values[roi], errors="raise")
         if np.iscomplexobj(values[roi].to_numpy()):
             raise ValueError("Extracted ROI values must be real numbers or missing.")
     if np.isinf(values[rois].to_numpy(float)).any():
         raise ValueError("Extracted ROI values must be finite or missing.")
-    master = clinical.merge(values.rename(columns=raw_names), on="simulation_id", how="left",
+    master = clinical.merge(values.rename(columns={**raw_names, "volume_mean": brain_column}), on="simulation_id", how="left",
                             sort=False, validate="many_to_one")
     sf = pd.to_numeric(master.ef_sf, errors="raise")
     with np.errstate(over="ignore", invalid="ignore"):
@@ -271,6 +273,11 @@ def _write_prepared(prepared, destination, *, field_name, publish_registry=True)
                 "clinical_mapping": "preserved from the supplied ROI-free clinical master",
                 "roi_sampling": "native tetrahedral barycenters; native-volume weights for averages, ordinary value percentiles",
                 "model_validation": readiness, "readiness_path": str(destination / "readiness.json")}
+    if f"{field_name}_brain_mean" in master:
+        manifest["global_field"] = {
+            "column": f"{field_name}_brain_mean", "source_column": "volume_mean",
+            "reference": "volume-weighted mean across finite native GM/WM tetrahedra, including zeros; independent of atlas coverage",
+        }
     _assert_stable_inputs(inputs)
     write_csv(destination / name, analysis)
     write_csv(destination / "roi_labels.csv", retained)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
@@ -198,6 +199,39 @@ def second_atlas_runs(saved_runs, tmp_path, *, atlas="second_atlas", name=None, 
     write_csv(lmm_dir / "coefficients.csv", coefficients)
     return SimpleNamespace(spearman=spear_root, lmm=lmm_root, name=name,
                            spear_dir=spear_dir, lmm_dir=lmm_dir)
+
+
+def add_normalized_variant(saved_runs):
+    """Two effective field scales from one immutable source master."""
+    normalization = dict(normalization_method="divide", normalization_column="magnE_mean_brain_mean",
+                         normed_global_field=True)
+    name = saved_runs.name + "_normalized"
+    folders = {}
+    for kind in ("spearman", "lmm"):
+        root = getattr(saved_runs, kind)
+        original = getattr(saved_runs, "spear_dir" if kind == "spearman" else "lmm_dir")
+        folder = original.with_name(name)
+        shutil.copytree(original, folder)
+        tables = ("spearman.csv",) if kind == "spearman" else (
+            "fit_status.csv", "coefficients.csv", "aic/comparisons.csv")
+        for table in tables:
+            rows = read_csv(folder / table)
+            for row in rows:
+                row.update(normalization)
+            write_csv(folder / table, rows)
+        manifest_path = folder / ("manifest.json" if kind == "spearman" else "run.json")
+        manifest = json.loads(manifest_path.read_text())
+        manifest.update(normalization, analysis_name=name, atlas="atlas_with_underscores")
+        for configuration in manifest.get("configurations", []):
+            configuration.update(normalization)
+        write_json(manifest_path, manifest)
+        with (root / "masters.tsv").open(newline="") as stream:
+            source_registry = list(csv.DictReader(stream, delimiter="\t"))
+        write_csv(root / "analyses.tsv", [
+            source_registry[0], {**source_registry[0], "analysis": name, **normalization},
+        ], delimiter="\t")
+        folders[kind] = folder
+    return SimpleNamespace(name=name, **folders)
 
 
 def add_log_variant(saved_runs):
@@ -466,6 +500,43 @@ def test_html_escapes_embedded_script_terminators_and_titles(saved_runs):
     data = report_data(saved_runs.output)
     assert data["summary"]["title"] == attack
     assert any(row["roi_name"] == attack for row in data["spearman"])
+
+
+def test_chunked_html_round_trips_through_offline_browser_and_exports(saved_runs, monkeypatch):
+    from simnibs_parcel_analysis import analysis_report
+
+    limit = 173  # Split inside records, Unicode escapes and JSON field names.
+    monkeypatch.setattr(analysis_report, "HTML_CHUNK_BYTES", limit)
+    label = 'prefix</script> "&,\n\u2028🧠'
+    rows = read_csv(saved_runs.spear_dir / "spearman.csv")
+    rows[0]["feature_roi_name"] = label
+    write_csv(saved_runs.spear_dir / "spearman.csv", rows)
+    build(saved_runs, title=label, fdr_method="bh")
+    output = saved_runs.output / "index.html"
+    html = output.read_text()
+    assert label not in html
+    assert report_data(saved_runs.output) == {"format": "report-json-lines-v1"}
+    chunks = re.findall(r'<script class="report-chunk" type="text/plain">(.*?)</script>', html, re.S)
+    assert len(chunks) > 2 and all(0 < len(chunk.encode("ascii")) <= limit for chunk in chunks)
+    records = [json.loads(line) for line in "".join(chunks).splitlines()]
+    assert [record["title"] for table, record in records if table == "summary"] == [label]
+    assert {table for table, record in records} == {"summary", "overview", "provenance", "spearman", "lmm"}
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is unavailable for the offline browser check")
+    completed = subprocess.run([node, str(ROOT / "tests/test_report_filters.js"),
+                                str(ROOT / "src/simnibs_parcel_analysis/report_template.html"), str(output)],
+                               text=True, capture_output=True, timeout=60)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    browser = {item["name"]: list(csv.DictReader(io.StringIO(item["csv"].lstrip("\ufeff"))))
+               for item in json.loads(completed.stdout)}
+    spear = browser["spearman_filtered.csv"]
+    full = read_csv(saved_runs.output / "spearman.csv")
+    assert len(spear) == len(full) == 4
+    assert label in {row["roi_name"] for row in spear}
+    assert sorted(float(row["q_value"]) for row in spear) == sorted(float(row["q_value"]) for row in full)
+    assert len(browser["lmm_filtered.csv"]) == len(read_csv(saved_runs.output / "lmm_fits.csv")) == 3
 
 
 @pytest.mark.parametrize("method", ["bh", "by"])
@@ -1022,3 +1093,155 @@ def test_single_run_provenance_fields_remain_compatible(saved_runs, sequences):
     assert result["lmm_runs"] == [result["lmm_run"]]
     assert result["counts"]["spearman_rows"] == 4
     assert result["counts"]["lmm_fit_rows"] == 3
+
+
+@pytest.mark.parametrize("metadata,expected", [
+    ({"normalization_method": "none"}, False),
+    ({"normalization_method": "divide", "normalization_column": "magnE_mean_brain_mean"}, True),
+    ({"normalization_method": "divide", "normalization_column": "other_mean"}, False),
+    ({"normalization_method": "divide"}, None),
+    ({"normalization_method": "brain_mean", "normalization_column": "magnE_mean_brain_mean"}, None),
+    ({}, None),
+    ({"normed_global_field": "1.0"}, True),
+    ({"normed_global_field": "0.0"}, False),
+])
+def test_report_resolves_effective_global_normalization_from_saved_metadata(metadata, expected):
+    from simnibs_parcel_analysis.analysis_report import _normalization_metadata
+    resolved = _normalization_metadata({"field_name": "magnE_mean", **metadata}, {}, {})
+    assert resolved["normed_global_field"] is expected
+
+
+@pytest.mark.parametrize("settings_key", ["settings", "arguments"])
+def test_custom_feature_normalization_uses_requested_analysis_field(settings_key):
+    from simnibs_parcel_analysis.analysis_report import _normalization_metadata
+    raw = dict(field_name="source_field", normalization_method="divide",
+               normalization_column="magnE_mean_brain_mean", normed_global_field=True)
+    resolved = _normalization_metadata(raw, {}, {settings_key: {"field_name": "magnE_mean"}})
+    assert resolved["normed_global_field"] is True
+
+
+def test_raw_and_normalized_variants_share_source_without_colliding_or_pooling_stability(saved_runs):
+    add_normalized_variant(saved_runs)
+    build(saved_runs, fdr_method="bh")
+    payload = report_data(saved_runs.output)
+    assert len(payload["spearman"]) == 8
+    assert len(payload["lmm"]) == 6
+    for kind in ("spearman", "lmm"):
+        assert {row["normed_global_field"] for row in payload[kind]} == {False, True}
+        assert all(row["normalization_column"] == "magnE_mean_brain_mean"
+                   for row in payload[kind] if row["normed_global_field"])
+    assert all(row["source_master_match"] == "matched" for row in payload["provenance"])
+    for table in ("spearman", "lmm_fits", "lmm_coefficients", "lmm_aic", "overview", "provenance"):
+        assert {row["normed_global_field"] for row in read_csv(saved_runs.output / f"{table}.csv")} == {"False", "True"}
+    stability = read_csv(saved_runs.output / "roi_stability.csv")
+    assert {row["normed_global_field"] for row in stability} == {"False", "True"}
+    assert all(row["n_configurations"] == "1" for row in stability)
+    assert all(row["q_value"] is not None for row in payload["spearman"])
+    # The source-only registry remains one master; discovery uses both analyses.
+    assert len(read_csv(saved_runs.spearman / "masters.tsv")) == 1
+
+
+def test_custom_predictor_report_retains_source_field_groups_and_requested_normalization(saved_runs):
+    variant = add_normalized_variant(saved_runs)
+    path = variant.spearman / "spearman.csv"
+    rows = read_csv(path)
+    for row in rows:
+        row["field_name"] = "source_field"
+    write_csv(path, rows)
+    manifest_path = variant.spearman / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["settings"]["field_name"] = "magnE_mean"
+    write_json(manifest_path, manifest)
+    build(saved_runs)
+    normalized = [row for row in report_data(saved_runs.output)["spearman"]
+                  if row["analysis"] == variant.name]
+    assert len(normalized) == 4
+    assert all(row["field_name"] == "source_field" and row["normed_global_field"] is True for row in normalized)
+
+
+def test_mixed_as_is_normalization_provenance_keeps_boolean_scalar_blank_and_descriptors(saved_runs):
+    path = saved_runs.spear_dir / "spearman.csv"
+    rows = read_csv(path)
+    rows.extend({**row, "normalization_method": "divide", "normalization_column": "magnE_mean_brain_mean",
+                 "normed_global_field": True} for row in list(rows))
+    write_csv(path, rows)
+    manifest_path = saved_runs.spear_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["n_hypotheses"] = len(rows)
+    write_json(manifest_path, manifest)
+    build(saved_runs)
+    payload = report_data(saved_runs.output)
+    source = next(row for row in payload["provenance"] if row["kind"] == "spearman")
+    assert source["normed_global_field"] is None
+    assert {item["normed_global_field"] for item in source["normalization_descriptors"]} == {False, True}
+    source_csv = next(row for row in read_csv(saved_runs.output / "provenance.csv") if row["kind"] == "spearman")
+    assert source_csv["normed_global_field"] == ""
+    assert {row["normed_global_field"] for row in payload["overview"] if row["kind"] == "spearman"} == {False, True}
+
+
+@pytest.mark.parametrize("location", ["fit", "configuration", "coefficient", "aic", "registry"])
+def test_conflicting_saved_global_normalization_flags_fail_before_output_creation(saved_runs, location):
+    variant = add_normalized_variant(saved_runs)
+    if location == "configuration":
+        path = variant.lmm / "run.json"
+        manifest = json.loads(path.read_text())
+        manifest["configurations"][0]["normed_global_field"] = False
+        write_json(path, manifest)
+    elif location == "registry":
+        path = saved_runs.lmm / "analyses.tsv"
+        with path.open(newline="") as stream:
+            rows = list(csv.DictReader(stream, delimiter="\t"))
+        rows[1]["normed_global_field"] = False
+        write_csv(path, rows, delimiter="\t")
+    else:
+        path = variant.lmm / {"fit": "fit_status.csv", "coefficient": "coefficients.csv", "aic": "aic/comparisons.csv"}[location]
+        rows = read_csv(path)
+        rows[0]["normed_global_field"] = False
+        write_csv(path, rows)
+    with pytest.raises(ValueError, match="(?i)normed_global_field"):
+        build(saved_runs)
+    assert not saved_runs.output.exists()
+
+
+@pytest.mark.parametrize("include_spearman", [False, True])
+def test_report_retains_ambiguous_legacy_normalization_as_unknown(saved_runs, include_spearman):
+    for table in ("fit_status.csv", "aic/comparisons.csv"):
+        path = saved_runs.lmm_dir / table
+        rows = read_csv(path)
+        for row in rows:
+            row.pop("normalization_method", None)
+        write_csv(path, rows)
+    manifest_path = saved_runs.lmm_dir / "run.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["configurations"][0].pop("normalization_method")
+    write_json(manifest_path, manifest)
+    from simnibs_parcel_analysis.analysis_report import build_report
+    build_report(saved_runs.spearman if include_spearman else None, saved_runs.lmm, saved_runs.output)
+    assert all(row["normed_global_field"] is None for row in report_data(saved_runs.output)["lmm"])
+    assert all(row["normed_global_field"] == "" for row in read_csv(saved_runs.output / "lmm_fits.csv"))
+    assert all(row["normed_global_field"] == "" for row in read_csv(saved_runs.output / "roi_stability.csv")
+               if row["kind"] == "lmm")
+
+
+def test_source_hash_match_does_not_backfill_raw_normalization_into_normalized_regression(saved_runs):
+    path = saved_runs.lmm_dir / "fit_status.csv"
+    rows = read_csv(path)
+    for row in rows:
+        row.update(normalization_method="divide", normalization_column="magnE_mean_brain_mean", normed_global_field=True)
+    write_csv(path, rows)
+    manifest_path = saved_runs.lmm_dir / "run.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["configurations"][0].update(normalization_method="divide", normalization_column="magnE_mean_brain_mean",
+                                          normed_global_field=True)
+    write_json(manifest_path, manifest)
+    path = saved_runs.lmm_dir / "aic/comparisons.csv"
+    rows = read_csv(path)
+    for row in rows:
+        row.update(normalization_method="divide", normalization_column="magnE_mean_brain_mean", normed_global_field=True)
+    write_csv(path, rows)
+    build(saved_runs)
+    payload = report_data(saved_runs.output)
+    assert all(row["source_master_match"] == "matched" for row in payload["provenance"])
+    assert all(row["normed_global_field"] is False for row in payload["spearman"])
+    assert all(row["normed_global_field"] is True for row in payload["lmm"])
+    assert all(row["normalization_method"] == "divide" for row in payload["lmm"])

@@ -20,4 +20,4 @@ def test_report_filter_interactions_update_visible_inventory():
         cwd=ROOT, text=True, capture_output=True, timeout=60,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
-    assert "14 filter interaction cases passed" in completed.stdout
+    assert "16 filter interaction cases passed" in completed.stdout

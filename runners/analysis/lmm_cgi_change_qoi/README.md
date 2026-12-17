@@ -20,6 +20,26 @@ stimulation interaction from `ef_sf`. Values already normalized during master
 preparation retain that normalization. The saved scaled columns are not used
 as a second feature family for LMM fitting.
 
+Set `GLOBAL_FIELD_NORMALIZATION=raw`, `normalized`, or `both` to select the
+field representation. The default `as-is` uses the saved preparation values
+and keeps existing output names. Explicit modes append `_raw` or `_normalized`
+to each analysis name; `_log` follows that suffix for log-link analyses.
+
+```bash
+GLOBAL_FIELD_NORMALIZATION=both LINK_FUNCTIONS="identity log" SEX_EFFECT=both \
+  sbatch --export=ALL runners/analysis/lmm_cgi_change_qoi/run_lmm.sh "$MASTERS_TSV"
+```
+
+Normalized models use `E = ROI / <field_name>_brain_mean`, then compute
+`E:ef_sf` from that quotient and the saved factor. The denominator is the
+existing atlas-specific global mean, including for trimmed means and
+percentiles. Source masters are unchanged. A source already divided by its
+global mean can be reused by `normalized` without another division; `raw` and
+`both` require an unnormalized source. Invalid or unavailable divisors fail
+preflight before creating the batch. CAB-NP masters missing the global scalar
+must first be rebuilt from their saved extraction QOI. Results and reports
+identify the effective representation with `normed_global_field`.
+
 The existing model presets include baseline CGI, `ef_sf`, regional E-field,
 `E:ef_sf`, age, and the selected treatment of sex, with matching null models.
 `SEX_EFFECT=both` fits the fixed-sex and random-sex variants. To fit only the
@@ -71,8 +91,8 @@ alone is valid. Both full and null designs are checked; the random
 Explicit sex-specific slopes may be used when their design passes this check.
 
 Before creating a batch, the launcher runs one complete design dry run per
-source master, bounded by `SLURM_NTASKS`. These checks are independent of the
-Gaussian link. Preparation reads and validates each input again before freezing
+source master and selected normalization, bounded by `SLURM_NTASKS`. These
+checks are independent of the Gaussian link. Preparation reads and validates each input again before freezing
 the actual run. Formula syntax, independence assumptions, and statistical
 diagnostics are documented in the [LMM workflow](../../../docs/HCP_LMM_README.md).
 
@@ -189,15 +209,27 @@ LINK_FUNCTIONS="identity log" sbatch --export=ALL --ntasks=8 --mem=2G \
   runners/analysis/lmm_cgi_change_qoi/run_lmm_multiple.sh "$MASTERS_TSV"
 ```
 
+Both JSON formula drivers accept shared or experiment-level
+`global_field_normalization` (`as-is`, `raw`, `normalized`, or `both`). Each
+experiment's setting wins, followed by exported `GLOBAL_FIELD_NORMALIZATION`,
+then the shared JSON setting, then `as-is`. For example, a shared
+`"global_field_normalization": "both"` compares each formula with raw and
+normalized fields. The same normalization suffixes precede `_log`, and the
+expanded plan records the selected mode for every analysis.
+
 Nine masters and eight experiments produce 72 analyses for one link, or 144
-for both links when no experiment overrides the shared link selection. Each
+for both links when no experiment overrides the shared link selection.
+`GLOBAL_FIELD_NORMALIZATION=both` doubles those counts. Each
 sex treatment is fitted within its analysis. Formula names are appended to
 the original atlas/statistic name; log runs additionally end in `_log`.
 Every analysis has separate stdout/stderr logs under the new batch's `logs/`.
 
 All names, formula syntax, source registry rows, and overlapping duplicate
 models are checked before creating a batch. `--dry-run` performs this planning
-validation; each worker validates its complete data and design before fitting.
+validation; it does not read the numerical predictors to validate their global
+divisors or model designs. Each worker validates its requested normalization,
+complete data, and design before fitting. Consequently an invalid divisor can
+leave a staged formula-batch plan and logs, but no fits for the failed worker.
 `--prepare-only` exports the designs without numerical fits. Neither mode
 submits jobs. Formula arguments are passed literally, without shell evaluation.
 
@@ -225,6 +257,7 @@ the runtime guidance below.
 | `MASTERS_TSV` | Required registry if no positional TSV is supplied |
 | `FIELD_NAME` | `magnE_mean` |
 | `SEX_EFFECT` | `both`, `fixed`, or `random` |
+| `GLOBAL_FIELD_NORMALIZATION` | `as-is` (default), `raw`, `normalized`, or `both` |
 | `LINK_FUNCTIONS` | Space-separated `identity` (default), `log`, or `identity log` |
 | `MODEL_COMPARISON` | `none` (default) or `auto`; partial F/nonnested J for identity/fixed fits |
 | `FORMULA`, `NULL_FORMULA` | Optional paired full/null formulas |
@@ -255,7 +288,7 @@ are rejected. Legacy CSVs without the descriptor are accepted as `mean`.
 Each batch saves the original TSV as `input_masters.tsv` and its validated,
 absolute-path input list as `masters.tsv`.
 `analyses.tsv` lists the fitted variants with atlas, statistic, source master,
-link, and Gaussian family. Feed the batch directory to the ordinary report
+normalization mode, link, and Gaussian family. Feed the batch directory to the ordinary report
 generator; its arguments do not change when both links are present.
 
 Each master directory contains `run.json`, model inputs and task records,

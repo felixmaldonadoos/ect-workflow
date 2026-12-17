@@ -7,6 +7,30 @@ memory for older results as well; unavailable correlations stay unavailable.
 Matrix colors continue to show signed `rho`. Squared Spearman correlation is
 a rank-based summary and is not the regression model's coefficient of determination.
 
+Saved results expose the effective global-field normalization as
+`normed_global_field` in the HTML result tables, run inventory, ROI details,
+CSV exports, and PDF inventory/context. `True` means the ROI predictor was
+divided by the same observation's whole-brain mean; stimulation scaling remains
+a separate operation. Original ROI names are retained. The saved
+`normalization_method` and `normalization_column` identify the operation and
+divisor, including when normalization was already present in the input master.
+For a run containing several normalization states, provenance leaves its scalar
+flag blank and lists each state in `normalization_descriptors`.
+
+Raw and normalized analyses from the same master can appear together. Expanded
+`analyses.tsv` registries take precedence over source-only `masters.tsv` for
+both Spearman and regression. Analysis names must remain distinct. Regression
+matrices, forest axes, stability summaries, and PDF facets separate normalization
+variants. Source hashes describe the supplied master; a matching hash alone
+does not establish that two analyses used the same field transformation.
+
+For older results, the reporter derives the flag from explicit `none`
+normalization or `divide` by `<field_name>_brain_mean`. Other known divisors
+produce `False`; ambiguous missing metadata remains unknown (blank in CSVs).
+Conflicting saved flags and normalization descriptors are rejected. Reporting
+does not normalize values or modify saved analysis outputs. Optional FDR
+correction retains its existing families across all included variants.
+
 Multi-formula regression batches include `formula_name` in their result
 registry. The report shows that label in regression tables, inventory, matrix
 headings, forest labels, and exports, and retains the actual saved full/null
@@ -78,6 +102,33 @@ prints the selected location. Timestamps use `America/Chicago`.
 
 At least one input run is required. Supplying only one analysis type produces
 a report for that type.
+
+## Run the analyses and reports together
+
+From the repository root, preview the full batch or submit it to Slurm.
+
+```bash
+bash runners/analysis/full/main.sh --dry-run
+bash runners/analysis/full/main.sh
+```
+
+The launcher uses the existing HCP parcel, HCP cortex, Yeo2011, and rebuilt
+CAB-NP masters for mean, 5% trimmed mean, and 95th percentile ROI fields.
+It fits regressions with sex as a fixed effect and uses identity and log
+links for both raw and globally normalized fields. Spearman uses both saved
+predictor families (unscaled and stimulation-scaled) for each field
+representation. The binned-age sensitivity analysis refits all four atlases.
+CAB-NP uses per-feature missing-data handling in both age analyses. The
+launcher reads its binned-age registry from
+`cabnp_global_field_20261216_bin_age/clinical/masters.tsv` under the CAB-NP
+master directory, or from `BINNED_CABNP_MASTERS_TSV` when set. Spearman ranks
+are identical for the standard and binned-age inputs.
+
+Each submission prints a fresh directory under `results/analysis/full/` and
+records the Slurm IDs in `jobs.tsv`. After their analysis jobs succeed,
+`report_standard/index.html` combines the four atlases and
+`report_binned/index.html` displays the binned-age models. Both reports
+include CSV exports. Set `REPORT_PDF=1` when launching to add PDFs.
 
 ## Combine atlas batches from different runs
 

@@ -76,6 +76,8 @@ def registry_job(tmp_path):
                                      'registry': os.environ.get('MASTERS_TSV')}) + '\n')
         if dry_run:
             assert not Path(os.environ['RESULTS_DIR']).exists()
+            if os.environ.get('REGISTRY_PREFLIGHT_FAIL'):
+                raise SystemExit(24)
             print('{}')
             raise SystemExit(0)
         if os.environ.get('REGISTRY_RUNNER_FAIL'):
@@ -106,6 +108,7 @@ def registry_job(tmp_path):
         "MISSING": "error", "SEX_EFFECT": "both", "FORMULA": "", "NULL_FORMULA": "",
         "FIXED_FORMULA": "", "FIXED_NULL_FORMULA": "", "RANDOM_FORMULA": "", "RANDOM_NULL_FORMULA": "",
         "LINK_FUNCTIONS": "identity",
+        "GLOBAL_FIELD_NORMALIZATION": "as-is",
         # Per-atlas overrides must no longer choose inputs independently.
         "YEO_MASTER_PATH": "/unused/stale-yeo.csv",
         "HCP_PARCEL_MASTER_PATH": "/unused/stale-parcel.csv",
@@ -282,3 +285,49 @@ def test_lmm_expanded_name_collisions_fail_before_outputs(registry_job):
     assert "collision" in completed.stderr
     assert not fixture.capture.exists()
     assert not (fixture.root / "lmm results").exists()
+
+
+@pytest.mark.parametrize("kind", RUNNERS)
+def test_global_field_modes_expand_analyses_but_preserve_source_registry(registry_job, kind):
+    fixture = registry_job
+    links = ("identity", "log") if kind == "lmm" else (None,)
+    completed = launch(fixture, kind, overrides={
+        "GLOBAL_FIELD_NORMALIZATION": "both", "LINK_FUNCTIONS": "identity log",
+    })
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    calls = recorded(fixture)
+    expected = [(f"{row['atlas']}_{row['roi_statistic']}_{mode}" + ("_log" if link == "log" else ""), mode)
+                for row in fixture.rows for mode in ("raw", "normalized") for link in links]
+    names = [(call["options"]["--analysis-name"] if kind == "lmm"
+              else Path(call["options"]["--output-dir"]).name,
+              call["options"]["--global-field-normalization"]) for call in calls]
+    assert names == expected
+    batch = Path(calls[0]["results_dir"])
+    with (batch / "masters.tsv").open(newline="") as stream:
+        sources = list(csv.DictReader(stream, delimiter="\t"))
+    with (batch / "analyses.tsv").open(newline="") as stream:
+        analyses = list(csv.DictReader(stream, delimiter="\t"))
+    assert len(sources) == len(fixture.rows)
+    assert [(item["analysis"], item["global_field_normalization"]) for item in analyses] == expected
+    previews = [json.loads(line) for line in Path(fixture.environment["REGISTRY_PREFLIGHT_CAPTURE"]).read_text().splitlines()]
+    assert len(previews) == len(fixture.rows) * 2
+    assert [item["options"]["--global-field-normalization"] for item in previews] == ["raw", "normalized"] * len(fixture.rows)
+
+
+@pytest.mark.parametrize("kind", RUNNERS)
+@pytest.mark.parametrize("mode", ["", "invalid", "raw normalized"])
+def test_invalid_global_field_mode_fails_before_writes(registry_job, kind, mode):
+    completed = launch(registry_job, kind, overrides={"GLOBAL_FIELD_NORMALIZATION": mode})
+    assert completed.returncode != 0
+    assert not registry_job.capture.exists()
+    assert not (registry_job.root / f"{kind} results").exists()
+
+
+@pytest.mark.parametrize("kind", RUNNERS)
+def test_global_field_preflight_failure_creates_no_batch(registry_job, kind):
+    completed = launch(registry_job, kind, overrides={
+        "GLOBAL_FIELD_NORMALIZATION": "both", "REGISTRY_PREFLIGHT_FAIL": "1",
+    })
+    assert completed.returncode == 24
+    assert not registry_job.capture.exists()
+    assert not (registry_job.root / f"{kind} results").exists()

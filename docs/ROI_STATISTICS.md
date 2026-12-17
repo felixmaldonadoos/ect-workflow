@@ -101,3 +101,56 @@ masters without the descriptor are treated as `mean`.
 
 Previous outputs are not overwritten. Build a fresh run to obtain the new
 statistics and metadata.
+
+## Global-field normalization at analysis time
+
+Regression (fixed sex), mixed models (random sex), and generic Spearman accept
+`--global-field-normalization as-is|raw|normalized`. The default `as-is` keeps
+the representation saved by master preparation. `raw` requires unnormalized
+inputs. `normalized` divides each selected field by that observation's
+`<field_name>_brain_mean`; already normalized inputs using that same divisor
+are reused. Inputs normalized by another divisor cannot be converted: supply
+their original unnormalized master. Source CSVs and feature names are unchanged.
+
+The batch runners, including named formula batches, accept
+`GLOBAL_FIELD_NORMALIZATION=as-is|raw|normalized|both`. For example:
+
+```bash
+GLOBAL_FIELD_NORMALIZATION=both SEX_EFFECT=both \
+  sbatch runners/analysis/lmm_cgi_change_qoi/run_lmm.sh /path/to/masters.tsv
+
+GLOBAL_FIELD_NORMALIZATION=both \
+  sbatch runners/analysis/spearman_cgi_change_qoi/run_correlations.sh /path/to/masters.tsv
+```
+
+`both` requires raw inputs and creates separate `_raw` and `_normalized`
+analyses, with `_log` appended for log-link models. `masters.tsv` retains the
+unique source list; `analyses.tsv` lists expanded analyses for report discovery.
+The `normed_global_field` boolean records the effective representation in
+results and reports, together with `normalization_method` and
+`normalization_column`. It can be true for `as-is` if preparation already
+normalized the source. Ambiguous historical report metadata remains unknown.
+
+The global reference is atlas-specific: HCP uses an area-weighted cortical
+surface mean; Yeo uses the mean of nonzero GM/WM field voxels; CAB-NP uses the
+volume-weighted mean of all finite native GM/WM tetrahedra, including zeros
+and regions outside atlas coverage. This divisor remains the mean when the ROI
+summary is a trimmed mean or percentile. It is never a cohort-wide mean.
+
+Models use `E = saved_ROI / global_mean`, then compute `E * ef_sf`.
+Spearman divides the selected saved raw and/or scaled predictors by the
+global mean, without applying stimulation scaling again. Normalization is
+independent of Spearman's `--values raw|scaled|both` choice. Explicit features
+and prefix selections retain their custom names and all selected predictors
+are divided; clinical columns outside the selection remain unchanged.
+
+Divisors must be real, finite and positive wherever a selected predictor is
+present. Invalid divisors fail preparation even with per-feature missing-data
+handling. All-missing or unmatched ROI rows keep the existing missing-data
+policy. `--dry-run` validates Spearman inputs without writes or permutations.
+
+New CAB-NP masters carry the existing extraction `volume_mean` as
+`<field_name>_brain_mean`. Older QOI tables without it remain usable for raw
+analysis. Rebuild older masters with the saved ROI-free clinical input and
+original QOI through `cli/postprocessing/cabnp/prep_clinical_table.py` into a
+fresh directory; no extraction or rematching is needed.

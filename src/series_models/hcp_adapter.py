@@ -14,6 +14,7 @@ import pandas as pd
 from simnibs_parcel_analysis.hcp_correlations import (
     _dataset_provenance, _groups, _prepare_master,
 )
+from simnibs_parcel_analysis.field_normalization import normalize_global_field
 from simnibs_parcel_analysis.roi_statistics import resolve_roi_statistic
 
 from .adapters import _read_csv
@@ -24,6 +25,10 @@ from .model_spec import get_model_spec, resolve_formula_options
 MODEL_VARIANT = "baseline_dose"
 CONFIGURATION_COLUMNS = ["asf", "dataset_root", "model_type_dir", "step", "threshold", "field_name"]
 COURSE_COLUMNS = ["person_id", "series_num"]
+NORMALIZATION_COLUMNS = (
+    "normalization_method", "normalization_column", "normed_global_field",
+    "source_normalization_method", "source_normalization_column",
+)
 
 
 @dataclass
@@ -47,14 +52,24 @@ class PreparedHCP:
 
 def adapt_hcp_master(master, *, field_name="magnE_mean", all_datasets=False, features=None,
                      include_baseline=True, include_ef_interaction=True, age_sex_interaction=False,
-                     formula=None, null_formula=None, cohort_options=None, missing="error"):
+                     formula=None, null_formula=None, cohort_options=None, missing="error",
+                     global_field_normalization="as-is"):
     """Validate clinical covariates and separate configurations before modeling.
 
-    Raw columns are selected with the HCP adapter's exact hemisphere prefixes;
-    already scaled columns never become E. Person IDs are observation keys only.
+    The unscaled column family is selected by exact hemisphere prefixes, then
+    optional global-field division is applied once before building designs.
+    Already stimulation-scaled columns never become E. Person IDs are keys only.
     """
     if missing not in ("error", "per-feature"):
         raise ValueError("missing must be error or per-feature")
+    # Normalization variants belong to separate runs, not repeated observations
+    # within one model master. Check this before duplicate-course validation.
+    if isinstance(master, pd.DataFrame) and "field_name" in master:
+        source = master.loc[master.field_name.eq(field_name)]
+        for name in ("normalization_method", "normalization_column", "normed_global_field"):
+            if name in source and source[name].fillna("").nunique(dropna=False) > 1:
+                raise ValueError("One model master must contain one consistent source normalization; "
+                                 f"mixed {name} values require separate analyses")
     options = resolve_formula_options(
         include_baseline=include_baseline, include_ef_interaction=include_ef_interaction,
         age_sex_interaction=age_sex_interaction, formula=formula, null_formula=null_formula,
@@ -103,9 +118,17 @@ def adapt_hcp_master(master, *, field_name="magnE_mean", all_datasets=False, fea
         if missing_features:
             raise ValueError(f"Requested labeled parcels are absent: {sorted(missing_features)}")
         chosen = {label: chosen[label] for label in sorted(requested)}
+    selected = normalize_global_field(
+        selected, list(chosen.values()), field_name=field_name, mode=global_field_normalization,
+    )
+    for name in NORMALIZATION_COLUMNS:
+        if selected[name].nunique(dropna=False) != 1:
+            raise ValueError("One model master must contain one consistent normalization; "
+                             f"mixed {name} values require separate analyses")
     configurations = []
     for identity, group in _groups(selected, all_datasets=all_datasets):
         identity["roi_statistic"] = roi_statistic
+        identity.update({name: group[name].iloc[0] for name in NORMALIZATION_COLUMNS})
         group = group.sort_values(COURSE_COLUMNS).reset_index(drop=True)
         for label, column in chosen.items():
             values = pd.to_numeric(group[column], errors="raise").to_numpy(float)
@@ -128,7 +151,8 @@ def adapt_hcp_master(master, *, field_name="magnE_mean", all_datasets=False, fea
 
 def load_hcp_inputs(master_path, *, field_name="magnE_mean", all_datasets=False, features=None,
                     include_baseline=True, include_ef_interaction=True, age_sex_interaction=False,
-                    formula=None, null_formula=None, cohort_options=None, missing="error"):
+                    formula=None, null_formula=None, cohort_options=None, missing="error",
+                    global_field_normalization="as-is"):
     """Read saved postprocessing outputs without reconstructing clinical joins.
 
     Recorded scan choices, placement fallbacks, stimulation settings, outcomes,
@@ -141,6 +165,7 @@ def load_hcp_inputs(master_path, *, field_name="magnE_mean", all_datasets=False,
         include_baseline=include_baseline, include_ef_interaction=include_ef_interaction,
         age_sex_interaction=age_sex_interaction, formula=formula, null_formula=null_formula,
         cohort_options=cohort_options, missing=missing,
+        global_field_normalization=global_field_normalization,
     )
     audit = path.parent / "unassigned_clinical_series.csv"
     if audit.is_file():

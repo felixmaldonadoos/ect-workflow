@@ -22,6 +22,8 @@ def parse_args(argv=None):
     parser.add_argument("--analysis-name", required=True,
                         help="Fresh name under RESULTS_DIR/lmm/.")
     parser.add_argument("--field-name", default="magnE_mean")
+    parser.add_argument("--global-field-normalization", choices=("as-is", "raw", "normalized"),
+                        default="as-is", help="Preserve saved ROI values (default), require raw values, or divide by the saved global field mean.")
     parser.add_argument("--atlas", help="Atlas label for standalone report discovery.")
     parser.add_argument("--link-function", choices=("identity", "log"), default="identity")
     parser.add_argument("--model-comparison", choices=("none", "auto"), default="none",

@@ -22,7 +22,7 @@ from .fitting import (
     COEFFICIENT_COLUMNS, FitSettings, fit_feature, fit_null,
     sample_counts, validate_feature_design, validate_null_design,
 )
-from .hcp_adapter import MODEL_VARIANT, feature_frame, load_hcp_inputs
+from .hcp_adapter import MODEL_VARIANT, NORMALIZATION_COLUMNS, feature_frame, load_hcp_inputs
 from .model_spec import (
     RandomSexDesignConflict, get_model_spec, model_descriptor,
     resolve_formula_options, resolve_formula_options_by_sex,
@@ -143,7 +143,7 @@ COMPARISON_KEY = ("configuration_id", "sex_effect_choice", "feature_id", "model_
 def _empty_coefficients(identity_columns=()):
     """Keep all-failed and preparation-only exports readable as CSV tables."""
     columns = [*COEFFICIENT_COLUMNS, *MODEL_FIELDS, "configuration_id", "sex_effect_choice",
-               "feature_id", "model_id", "roi_name", *identity_columns]
+               "feature_id", "model_id", "roi_name", *NORMALIZATION_COLUMNS, *identity_columns]
     return pd.DataFrame(columns=list(dict.fromkeys(columns)))
 
 
@@ -337,7 +337,9 @@ def build_plan(args):
         Path(sources["master_path"]["path"]),
         field_name=args.field_name, all_datasets=args.all_datasets, features=args.features,
         **next(iter(options_by_sex.values())), cohort_options=cohort_options, missing=missing,
+        global_field_normalization=getattr(args, "global_field_normalization", "as-is"),
     )
+    normalization = {name: prepared.master[name].iloc[0] for name in NORMALIZATION_COLUMNS}
     modes = list(options_by_sex)
     tasks, configurations, cohorts, design_rows = [], [], {}, []
     feature_cohorts = {}
@@ -379,6 +381,8 @@ def build_plan(args):
             tasks.append({"task_id": len(tasks), "configuration_id": config_id,
                           "sex_effect": mode, "cohort_id": cohort_id,
                           "missing": missing,
+                          "global_field_normalization": getattr(args, "global_field_normalization", "as-is"),
+                          **normalization,
                           "comparison_settings": dict(comparison_settings),
                           "n_features": len(prepared.features), **descriptor})
             for label, column in prepared.features.items():
@@ -388,6 +392,7 @@ def build_plan(args):
                     diagnostics = validate_feature_design(design, sex_effect=mode, model_variant=MODEL_VARIANT,
                                                           **mode_options, **model_options)
                     design_rows.append({**prepared.feature_metadata.get(label, {}),
+                                        **normalization,
                                         "configuration_id": config_id, "sex_effect_choice": mode,
                                         "feature_id": label, "status": "prepared", **diagnostics,
                                         **(sample_audit if missing == "per-feature" else {}), **descriptor})
@@ -397,6 +402,7 @@ def build_plan(args):
                         raise
                     # A degenerate individual parcel remains an explicit attempt.
                     design_rows.append({**prepared.feature_metadata.get(label, {}),
+                                        **normalization,
                                         "configuration_id": config_id, "sex_effect_choice": mode,
                                         "feature_id": label, "status": "failed", "error": str(error),
                                         **(sample_audit if missing == "per-feature" else {}), **descriptor})
@@ -419,6 +425,8 @@ def build_plan(args):
         "model_variant": MODEL_VARIANT, "models": variants, "sex_effects": modes,
         **model_options, "distribution_family": "gaussian", "atlas": atlas,
         "roi_statistic": resolve_roi_statistic(prepared.master),
+        "global_field_normalization": getattr(args, "global_field_normalization", "as-is"),
+        **normalization,
         "formula_options": options, "formula_options_by_sex": options_by_sex, "cohort_options": cohort_options,
         "comparison_settings": comparison_settings,
         "missing": missing,
@@ -491,11 +499,14 @@ def prepare_run(args):
             else:
                 coefficients, status = fit_null(cohort, _settings(mode, manifest=manifest))
             status.update(**descriptor, sex_effect_choice=mode, cohort_id=cohort_id,
+                          **{name: manifest[name] for name in NORMALIZATION_COLUMNS},
                           **({"atlas": manifest["atlas"]} if manifest.get("atlas") else {}),
                           roi_statistic=manifest["roi_statistic"],
                           cohort_sha256=_sample_cohort_digest(cohort, cohort_options))
             if not coefficients.empty:
-                coefficients = coefficients.assign(**descriptor)
+                coefficients = coefficients.assign(
+                    **descriptor, **{name: manifest[name] for name in NORMALIZATION_COLUMNS},
+                )
             else:
                 coefficients = _empty_coefficients(("cohort_id", "cohort_sha256", "roi_statistic", "atlas"))
             _json(folder / "status.json", status)
@@ -517,6 +528,18 @@ def _load_run(analysis_name):
         raise ValueError("Preparation-only runs cannot be fitted or finalized; use a fresh analysis name")
     _comparison_settings(manifest=manifest)
     _missing_policy(manifest=manifest)
+    normalization_mode = manifest.get("global_field_normalization", "as-is")
+    if normalization_mode not in ("as-is", "raw", "normalized"):
+        raise ValueError("Saved global_field_normalization must be as-is, raw, or normalized")
+    if normalization_mode == "normalized" and manifest.get("normed_global_field") is not True:
+        raise ValueError("Saved normalized run lacks matching global-field metadata")
+    if normalization_mode == "raw" and (manifest.get("normalization_method") != "none"
+                                         or manifest.get("normed_global_field") is not False):
+        raise ValueError("Saved raw run has incompatible normalization metadata")
+    for entry in manifest["configurations"]:
+        for name in NORMALIZATION_COLUMNS:
+            if name in manifest and entry.get(name) != manifest[name]:
+                raise ValueError("Saved configuration normalization metadata differs from the run")
     options_by_sex = _formula_options_by_sex(manifest=manifest)
     for mode in manifest["sex_effects"]:
         expected = _descriptor(manifest, mode)
@@ -536,6 +559,11 @@ def _load_run(analysis_name):
     for task in manifest["tasks"]:
         if task.get("missing", "error") != _missing_policy(manifest=manifest):
             raise ValueError("Fit-task missing settings differ from the run")
+        if task.get("global_field_normalization", "as-is") != normalization_mode:
+            raise ValueError("Fit-task normalization settings differ from the run")
+        for name in NORMALIZATION_COLUMNS:
+            if name in manifest and task.get(name) != manifest[name]:
+                raise ValueError("Fit-task normalization metadata differs from the run")
         _check_descriptor(task, _descriptor(manifest, task["sex_effect"]), "Saved task")
         if _comparison_settings(manifest={"comparison_settings": task.get("comparison_settings", {"method": "none"})}) != _comparison_settings(manifest=manifest):
             raise ValueError("Saved task comparison settings differ from the run")
@@ -550,6 +578,11 @@ def _read_config(root, entry, cohort_options=None):
     frame = pd.read_csv(path, float_precision="round_trip", keep_default_na=False, na_values=["", "NaN", "nan"])
     if cohort_sha256(frame, **(cohort_options or {"model_variant": MODEL_VARIANT})) != entry["cohort_sha256"]:
         raise ValueError("Prepared configuration cohort hash differs")
+    for name in NORMALIZATION_COLUMNS:
+        if name in entry:
+            expected = "" if pd.isna(entry[name]) else entry[name]
+            if name not in frame or not frame[name].fillna("").eq(expected).all():
+                raise ValueError("Prepared configuration normalization metadata differs")
     return frame
 
 
@@ -819,6 +852,9 @@ def finalize_run(analysis_name):
     # The comparison helper's legacy null-reference schema omits this field;
     # every row belongs to the one statistic validated for this master.
     aic["roi_statistic"] = manifest.get("roi_statistic", "mean")
+    for name in NORMALIZATION_COLUMNS:
+        if name in manifest:
+            aic[name] = manifest[name]
     if manifest.get("atlas"):
         aic["atlas"] = manifest["atlas"]
     # Reserve final output before writing so concurrent finalizers cannot collide.
@@ -852,6 +888,8 @@ def finalize_run(analysis_name):
     summary = {"status": "complete", "planned_feature_fits": manifest["planned_feature_fits"],
                **model_options, "distribution_family": "gaussian", "atlas": manifest.get("atlas"),
                "roi_statistic": manifest.get("roi_statistic", "mean"),
+               "global_field_normalization": manifest.get("global_field_normalization", "as-is"),
+               **{name: manifest[name] for name in NORMALIZATION_COLUMNS if name in manifest},
                "missing": missing,
                "attempted_feature_fits": len(all_status), "null_fits": len(null_statuses),
                "n_configurations": len(manifest["configurations"]), "n_features": len(manifest["features"]),

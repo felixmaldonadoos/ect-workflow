@@ -31,7 +31,7 @@ DEFAULT_HCP_LUT = _ATLAS_ROOT / "hcp/mni/HCP-Multi-Modal-Parcellation-1.0.xml"
 CONFIGURATION_COLUMNS = ("asf", "model_type_dir", "step", "threshold")
 _SAFE_COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _ATLASES = {"mni_yeo2011": "parcel", "hcp_parcel": "parcel", "hcp_cortex": "cortex"}
-_DIMENSIONS = ("dataset_root", "y", "field_name", "normalization_method", "normalization_column")
+_DIMENSIONS = ("dataset_root", "y", "field_name", "normalization_method", "normalization_column", "normed_global_field")
 
 
 @dataclass(frozen=True)
@@ -100,7 +100,33 @@ def _registry(run: Path) -> tuple[list[dict], dict]:
         seen.add(pair)
         names.add(analysis)
         entries.append({"analysis": analysis, "atlas": pair[0], "roi_statistic": pair[1]})
-    return entries, {"input_masters.tsv": input_hash, "masters.tsv": saved_hash}
+    hashes = {"input_masters.tsv": input_hash, "masters.tsv": saved_hash}
+    inventory = run / "analyses.tsv"
+    if not inventory.is_file():
+        return entries, hashes
+    analyses, hashes["analyses.tsv"] = _table(inventory, delimiter="\t")
+    if not (required | {"analysis", "global_field_normalization"}).issubset(analyses[0]):
+        raise ValueError("analyses.tsv requires analysis, atlas, roi_statistic, master_path, and global_field_normalization.")
+    sources = {(row["atlas"], row["roi_statistic"], _master_identity(row["master_path"], run))
+               for row in saved}
+    expanded, identities, names, covered = [], set(), set(), set()
+    for row in analyses:
+        source = (row["atlas"], row["roi_statistic"], _master_identity(row["master_path"], run))
+        mode = row["global_field_normalization"]
+        if source not in sources or mode not in ("as-is", "raw", "normalized"):
+            raise ValueError("Expanded analysis disagrees with its source master or normalization mode.")
+        analysis = _component(row["analysis"])
+        identity = (*source, mode)
+        if (run / analysis).resolve().parent != run or analysis in names or identity in identities:
+            raise ValueError(f"Duplicate or unsafe expanded analysis: {analysis!r}")
+        names.add(analysis)
+        identities.add(identity)
+        covered.add(source)
+        expanded.append({"analysis": analysis, "atlas": source[0], "roi_statistic": source[1],
+                         "global_field_normalization": mode})
+    if covered != sources:
+        raise ValueError("Expanded analysis registry omits a source master.")
+    return expanded, hashes
 
 
 def _canonical_roi(roi: str) -> str:
@@ -216,6 +242,20 @@ def _analysis_maps(run: Path, entry: dict, atlas: _Atlas):
         if len(values) != 1:
             raise ValueError(f"Additional {key} dimensions would merge distinct results in {path}.")
         dimensions[key] = next(iter(values))
+    mode = entry.get("global_field_normalization", "as-is")
+    if mode == "raw" and (dimensions["normalization_method"] != "none"
+                           or dimensions["normalization_column"] != ""):
+        raise ValueError(f"Raw analysis has incompatible saved normalization metadata: {path}")
+    if mode == "normalized" and (
+        dimensions["normalization_method"] != "divide"
+        or dimensions["normalization_column"] != f"{dimensions['field_name']}_brain_mean"
+    ):
+        raise ValueError(f"Normalized analysis has incompatible saved normalization metadata: {path}")
+    flag = dimensions["normed_global_field"].lower()
+    if mode != "as-is" and flag and flag not in (
+        ("true", "1", "1.0") if mode == "normalized" else ("false", "0", "0.0")
+    ):
+        raise ValueError(f"Analysis normalization disagrees with normed_global_field: {path}")
     for key, expected in (("roi_statistic", entry["roi_statistic"]), ("roi_level", _ATLASES[entry["atlas"]])):
         if key in rows[0] and {row[key] for row in rows} != {expected}:
             raise ValueError(f"Result {key} disagrees with registry atlas/statistic: {path}")
@@ -248,7 +288,10 @@ def _analysis_maps(run: Path, entry: dict, atlas: _Atlas):
         group["coefficients"].update(dict.fromkeys(labels, rho))
     specs = []
     for key, group in sorted(grouped.items()):
-        filename = "_".join((entry["atlas"], entry["roi_statistic"], *key)) + ".nii.gz"
+        prefix = (entry["atlas"], entry["roi_statistic"])
+        if mode != "as-is":
+            prefix += (mode,)
+        filename = "_".join((*prefix, *key)) + ".nii.gz"
         if len(filename.encode()) > 255:
             raise ValueError(f"Output filename is too long: {filename}")
         record = {

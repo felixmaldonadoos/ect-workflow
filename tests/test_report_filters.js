@@ -66,9 +66,10 @@ function fixture() {
     overview,provenance,spearman,lmm};
 }
 
-function boot(data=fixture()) {
-  const html=template.replaceAll('__REPORT_TITLE__','Filter fixture').replace('__REPORT_DATA__',JSON.stringify(data));
-  const elements=new Map(), downloads=[], urls=new Map();
+function boot(data=fixture(), renderedHtml) {
+  const html=renderedHtml || template.replaceAll('__REPORT_TITLE__','Filter fixture').replace(
+    '__REPORT_SCRIPTS__','<script id="report-data" type="application/json">'+JSON.stringify(data)+'</script>');
+  const elements=new Map(), downloads=[], urls=new Map(), blobSizes=[];
   const camel=value=>value.replace(/-([a-z])/g,(_,c)=>c.toUpperCase());
   class Element {
     constructor(id, tagName='div') {Object.assign(this,{id,tagName:tagName.toUpperCase(),dataset:{},value:'',checked:false,
@@ -100,11 +101,14 @@ function boot(data=fixture()) {
   for(const match of html.matchAll(/<([a-z][\w-]*)\b[^>]*\bid="([^"]+)"[^>]*>/gi))if(!elements.has(match[2]))elements.set(match[2],new Element(match[2],match[1]));
   for(const match of html.matchAll(/<button[^>]*id="(tab-[^"]+)"[^>]*data-view="([^"]+)"/g))elements.get(match[1]).dataset.view=match[2];
   for(const id of ['spearman-p','lmm-p','matrix-kind'])elements.get(id).innerHTML=html.match(new RegExp('<select id="'+id+'">([\\s\\S]*?)<\\/select>'))[1];
-  elements.get('report-data').textContent=JSON.stringify(data);
+  elements.get('report-data').textContent=html.match(/<script id="report-data" type="application\/json">([\s\S]*?)<\/script>/)[1];
+  const chunks=[...html.matchAll(/<script class="report-chunk" type="text\/plain">([\s\S]*?)<\/script>/g)]
+    .map(match=>({textContent:match[1]}));
   const controls=[...elements.values()].filter(element=>element.tagName==='SELECT'||element.tagName==='INPUT');
   const sidebar=controls.filter(element=>element.id!=='matrix-kind');
   const document={title:'Filter fixture',getElementById:id=>elements.get(id)||null,
     querySelectorAll(selector){
+      if(selector==='script.report-chunk')return chunks;
       if(selector==='[data-view]')return [...elements.values()].filter(element=>element.dataset.view);
       if(selector==='.view')return [...elements.values()].filter(element=>element.id.startsWith('view-'));
       if(selector.replace(/\s/g,'')==='.filtersselect,.filtersinput')return sidebar;
@@ -112,7 +116,7 @@ function boot(data=fixture()) {
       throw Error('DOM adapter needs selector: '+selector);
     },
     createElement(){return{click(){downloads.push({name:this.download,csv:urls.get(this.href)});}};}};
-  const Blob=class{constructor(parts){this.text=parts.join('');}};
+  const Blob=class{constructor(parts){blobSizes.push(parts.map(part=>part.length));this.text=parts.join('');}};
   const URL={createObjectURL(blob){const key='blob:'+urls.size;urls.set(key,blob.text);return key;},revokeObjectURL(){}};
   const script=html.match(/<script>\s*([\s\S]*?)<\/script>/)[1];
   vm.runInNewContext(script,{document,Blob,URL,console,setTimeout:callback=>{callback();return 1;},clearTimeout(){},requestAnimationFrame:callback=>callback()});
@@ -130,13 +134,38 @@ function boot(data=fixture()) {
         convergedWithoutWald:Number(cells[17].replaceAll(',','')),notConverged:Number(cells[18].replaceAll(',','')),
         convergenceUnknown:Number(cells[19].replaceAll(',','')),cells}));
   }
-  return {get,set,click,inventory,downloads,controls:sidebar,data};
+  return {get,set,click,inventory,downloads,controls:sidebar,data,blobSizes};
+}
+
+if(process.argv[3]){
+  const app=boot(null,fs.readFileSync(process.argv[3],'utf8'));
+  for(const kind of ['spearman','lmm']){
+    app.click('tab-'+kind);
+    app.click('export-'+kind);
+  }
+  console.log(JSON.stringify(app.downloads));
+  return;
 }
 
 function sum(rows,key='results'){return rows.reduce((total,row)=>total+row[key],0);}
 function kind(rows,name){return rows.filter(row=>row.kind===name);}
 const tests=[];
 const test=(name,callback)=>tests.push([name,callback]);
+
+test('large filtered CSV creates multiple Blob parts and includes late columns',()=>{
+  const data=fixture();
+  data.spearman[0].extra='x'.repeat(600000);
+  data.spearman[1].extra='y'.repeat(600000);
+  data.spearman[3].late_column='last';
+  const app=boot(data);
+  app.click('tab-spearman');
+  app.click('export-spearman');
+  assert.ok(app.blobSizes[0].length>2);
+  assert.match(app.downloads[0].csv,/\blate_column\b/);
+  assert.ok(app.downloads[0].csv.includes(data.spearman[0].extra));
+  assert.ok(app.downloads[0].csv.includes(data.spearman[1].extra));
+  assert.ok(app.downloads[0].csv.includes('last'));
+});
 
 test('overview inventory applies atlas, method, step, model and threshold changes',()=>{
   const app=boot();
@@ -432,6 +461,51 @@ test('unavailable Wald counts distinguish convergence and update with regression
   assert.match(app.get('lmm-results').innerHTML,/Wald inference/);
   assert.match(app.get('lmm-results').innerHTML,/Converged/);
   assert.match(app.get('lmm-results').innerHTML,/Sex variance boundary/);
+});
+
+test('global normalization variants remain visible in inventories details matrices and CSV exports',()=>{
+  const data=fixture();
+  for(const kind of ['spearman','lmm']){
+    data[kind].forEach(row=>row.normed_global_field=false);
+    data[kind].push(...data[kind].map(row=>({...row,analysis:row.analysis+'_normalized',
+      normalization_method:'divide',normalization_column:'magnE_mean_brain_mean',normed_global_field:true})));
+  }
+  const app=boot(data);
+  assert.match(app.get('view-overview').innerHTML,/normed_global_field/);
+  app.click('export-overview');
+  let rows=flatCsv(app.downloads[0].csv);
+  assert.deepEqual([...new Set(rows.map(row=>row.normed_global_field))].sort(),['false','true']);
+  app.set('filter-normalization','divide');
+  app.click('export-overview');
+  assert.ok(flatCsv(app.downloads[1].csv).every(row=>row.normed_global_field==='true'));
+  for(const kind of ['spearman','lmm']){
+    app.click('tab-'+kind);
+    assert.match(app.get(kind+'-results').innerHTML,/normed_global_field/);
+    app.click('export-'+kind);
+    rows=flatCsv(app.downloads.at(-1).csv);
+    assert.ok(rows.length>0&&rows.every(row=>row.normed_global_field==='true'));
+  }
+  app.get('lmm-results').querySelectorAll('[data-detail-index]')[0].click();
+  const details=app.get('roi-dialog-body').innerHTML;
+  assert.match(details,/normed_global_field/);
+  assert.match(details,/normed_global_field true/);
+  assert.match(details,/normed_global_field false/);
+  assert.equal((details.match(/class="svg-forest"/g)||[]).length,2);
+  app.click('export-roi-lmm');
+  rows=flatCsv(app.downloads.at(-1).csv);
+  assert.deepEqual([...new Set(rows.map(row=>row.normed_global_field))].sort(),['false','true']);
+  app.click('reset-filters');
+  app.set('filter-atlas','atlas_A');
+  app.click('tab-matrix');
+  app.set('matrix-kind','lmm');
+  const matrix=app.get('matrix-results').innerHTML;
+  assert.equal((matrix.match(/class="matrix-facet"/g)||[]).length,2);
+  assert.match(matrix,/normed_global_field true/);
+  assert.match(matrix,/normed_global_field false/);
+  assert.doesNotMatch(matrix,/duplicate cells/);
+  app.click('export-matrix');
+  rows=flatCsv(app.downloads.at(-1).csv);
+  assert.deepEqual([...new Set(rows.map(row=>row.normed_global_field))].sort(),['false','true']);
 });
 
 for(const [name,callback] of tests){callback();console.log('PASS '+name);}

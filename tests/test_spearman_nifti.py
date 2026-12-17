@@ -319,3 +319,84 @@ def test_registry_statistic_disagreement_fails_preflight(tmp_path, assets):
     with pytest.raises(ValueError):
         export_spearman_niftis(root, **assets.kwargs)
     assert not (root / "mri").exists()
+
+
+def expanded_run(tmp_path):
+    rows = [coefficient("lh.example", -.75, feature_atlas_label=2),
+            coefficient("lh.example", .5, value_type="scaled", feature_atlas_label=2)]
+    root = make_run(tmp_path, [("mni_yeo2011", "mean", rows)])
+    source = pd.read_csv(root / "masters.tsv", sep="\t").iloc[0].to_dict()
+    original = root / source["analysis"]
+    inventory = []
+    for mode in ("raw", "normalized"):
+        name = f"{source['analysis']}_{mode}"
+        child = root / name
+        child.mkdir()
+        frame = pd.DataFrame(rows)
+        frame["normed_global_field"] = mode == "normalized"
+        if mode == "normalized":
+            frame["normalization_method"] = "divide"
+            frame["normalization_column"] = "magnE_mean_brain_mean"
+            frame["rho"] = [.25, -.2]
+        frame.to_csv(child / "spearman.csv", index=False)
+        (child / "manifest.json").write_text(json.dumps({"status": "complete"}))
+        inventory.append({**source, "analysis": name, "global_field_normalization": mode})
+    # The source registry identifies inputs; it does not identify result folders.
+    for path in original.iterdir():
+        path.unlink()
+    original.rmdir()
+    pd.DataFrame(inventory).to_csv(root / "analyses.tsv", sep="\t", index=False)
+    return root
+
+
+def test_expanded_normalization_registry_exports_distinct_saved_maps(tmp_path, assets):
+    root = expanded_run(tmp_path)
+    manifest = export_spearman_niftis(root, **assets.kwargs)
+    assert manifest["n_outputs"] == 4
+    assert "analyses.tsv" in manifest["registry_sha256"]
+    assert len({row["path"] for row in manifest["outputs"]}) == 4
+    expected = {("raw", "raw"): -.75, ("raw", "scaled"): .5,
+                ("normalized", "raw"): .25, ("normalized", "scaled"): -.2}
+    for (mode, family), rho in expected.items():
+        image = output_image(root, manifest, global_field_normalization=mode, value_type=family)
+        np.testing.assert_allclose(image.get_fdata()[assets.yeo_labels == 2], rho)
+        record = next(row for row in manifest["outputs"]
+                      if row["global_field_normalization"] == mode and row["value_type"] == family)
+        assert record["path"] == f"mni_yeo2011_mean_{mode}_asf_5_skin_double_step_0_80_{family}.nii.gz"
+
+
+def test_as_is_analysis_inventory_preserves_legacy_export_names(tmp_path, assets):
+    root = make_run(tmp_path, [("mni_yeo2011", "mean", [
+        coefficient("lh.example", -.75, feature_atlas_label=2),
+    ])])
+    saved = pd.read_csv(root / "masters.tsv", sep="\t")
+    saved.assign(global_field_normalization="as-is").to_csv(root / "analyses.tsv", sep="\t", index=False)
+    manifest = export_spearman_niftis(root, dry_run=True, **assets.kwargs)
+    assert manifest["outputs"][0]["path"] == "mni_yeo2011_mean_asf_5_skin_double_step_0_80_raw.nii.gz"
+    assert not (root / "mri").exists()
+
+
+@pytest.mark.parametrize("problem", ["source", "mode", "duplicate", "result_metadata", "result_flag"])
+def test_invalid_expanded_normalization_inventory_fails_before_outputs(tmp_path, assets, problem):
+    root = expanded_run(tmp_path)
+    path = root / "analyses.tsv"
+    inventory = pd.read_csv(path, sep="\t")
+    if problem == "source":
+        inventory.loc[0, "master_path"] = "/wrong/source.csv"
+    elif problem == "mode":
+        inventory.loc[0, "global_field_normalization"] = "both"
+    elif problem == "duplicate":
+        inventory = pd.concat([inventory, inventory.iloc[:1]], ignore_index=True)
+    else:
+        result = root / inventory.loc[1, "analysis"] / "spearman.csv"
+        rows = pd.read_csv(result, keep_default_na=False)
+        if problem == "result_metadata":
+            rows["normalization_method"] = "none"
+            rows["normalization_column"] = ""
+        else:
+            rows["normed_global_field"] = False
+        rows.to_csv(result, index=False)
+    inventory.to_csv(path, sep="\t", index=False)
+    with pytest.raises(ValueError):
+        export_spearman_niftis(root, **assets.kwargs)
+    assert not (root / "mri").exists()

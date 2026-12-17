@@ -122,6 +122,57 @@ def test_opaque_explicit_features_custom_groups_and_sample_keys(tmp_path):
     assert (directory / "spearman_custom.csv").is_file()
 
 
+def test_global_normalization_divides_saved_raw_scaled_fields_and_audits(tmp_path):
+    frame = master_frame()
+    original = frame.copy(deep=True)
+    directory, source, results = run(tmp_path, frame, global_field_normalization="normalized")
+    pd.testing.assert_frame_equal(frame, original)
+    assert results.normed_global_field.eq(True).all()
+    for row in results.itertuples():
+        expected = spearmanr(frame[row.x] / frame.magnE_mean_brain_mean, frame.cgi_change)
+        assert row.rho == pytest.approx(expected.statistic)
+    samples = pd.read_csv(directory / "samples.csv")
+    np.testing.assert_allclose(samples["magnE_mean_scaled_lh.network_component"],
+                               frame["magnE_mean_scaled_lh.network_component"] / frame.magnE_mean_brain_mean)
+    assert json.loads((directory / "manifest.json").read_text())["settings"]["global_field_normalization"] == "normalized"
+    assert pd.read_csv(source).normalization_method.eq("none").all()
+
+
+@pytest.mark.parametrize("selection", [{"features": ["opaque name"]}, {"feature_prefixes": ["opaque"]}])
+def test_normalized_opaque_features_keep_custom_family_and_grouping(tmp_path, selection):
+    frame = pd.DataFrame({"sample_id": list("abcd"), "cgi_change": [1, 4, 2, 3],
+                          "opaque name": [20., 3., 6., 4.], "magnE_mean_brain_mean": [10., 1., 2., 4.],
+                          "field_name": "another_field", "age": [40, 50, 60, 70]})
+    _, _, results = run(tmp_path, frame, global_field_normalization="normalized", group_columns=[], **selection)
+    assert results.value_type.eq("custom").all()
+    assert results.rho.iloc[0] == pytest.approx(spearmanr([2, 3, 3, 1], frame.cgi_change).statistic)
+
+
+def test_normalization_dry_run_writes_nothing_and_validates_divisor(tmp_path):
+    source = tmp_path / "master.csv"
+    frame = master_frame()
+    frame.to_csv(source, index=False)
+    destination = tmp_path / "outputs"
+    plan = run_master_correlations(source, output_dir=destination, dry_run=True,
+                                   global_field_normalization="normalized")
+    assert plan["configurations"][0]["normed_global_field"] is True
+    assert not destination.exists()
+    frame.loc[0, "magnE_mean_brain_mean"] = 0
+    frame.to_csv(source, index=False)
+    with pytest.raises(ValueError, match="real, finite and positive"):
+        run_master_correlations(source, output_dir=destination, dry_run=True,
+                                global_field_normalization="normalized", missing="per-feature")
+    assert not destination.exists()
+
+
+def test_as_is_preserves_incomplete_historical_normalization_without_inventing_flag():
+    frame = pd.DataFrame({"sample_id": list("abc"), "cgi_change": [1, 3, 2],
+                          "roi": [3, 2, 1], "normalization_method": "divide"})
+    result = list(iter_master_correlations(frame, features=["roi"], skip_permutations=True))[0]
+    assert result.configuration["normed_global_field"] is None
+    assert result.results.rho.iloc[0] == pytest.approx(spearmanr(frame.roi, frame.cgi_change).statistic)
+
+
 def test_prefix_selection_uses_opaque_names_and_excludes_other_columns(tmp_path):
     frame = pd.DataFrame({
         "sample_id": ["a", "b", "c", "d"], "cgi_change": [1, 1, 3, 2],

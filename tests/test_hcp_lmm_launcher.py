@@ -55,6 +55,7 @@ def sandbox(tmp_path):
         p.add_argument('--analysis-name', required=True)
         p.add_argument('--master-path', required=True)
         p.add_argument('--field-name')
+        p.add_argument('--global-field-normalization', default='as-is')
         p.add_argument('--atlas')
         p.add_argument('--link-function', default='identity')
         p.add_argument('--model-comparison', default='none')
@@ -160,6 +161,29 @@ def test_link_and_atlas_are_frozen_into_preparation_and_submission_receipt(sandb
     receipt = json.loads((sandbox["run"] / "submission.json").read_text())
     assert receipt["link_function"] == "log"
     assert receipt["model_descriptors"]["random"]["estimation_convention"] == "marginal_ml_adaptive_quadrature"
+
+
+@pytest.mark.parametrize("execution", ["--dry-run", "--prepare-only", "--prepare-and-submit"])
+def test_global_field_normalization_reaches_staged_preparation(sandbox, execution):
+    result = launch(sandbox, execution, "--global-field-normalization", "normalized")
+    assert result.returncode == 0, result.stderr
+    calls = json.loads(sandbox["preparer_capture"].read_text())
+    assert calls[0][calls[0].index("--global-field-normalization") + 1] == "normalized"
+    if execution != "--dry-run":
+        arguments = json.loads((sandbox["run"] / "arguments.json").read_text())
+        assert arguments["global_field_normalization"] == "normalized"
+    if execution == "--prepare-and-submit":
+        receipt = json.loads((sandbox["run"] / "submission.json").read_text())
+        assert receipt["global_field_normalization"] == "normalized"
+
+
+def test_global_field_normalization_is_frozen_in_submission_controller(sandbox):
+    result = launch(sandbox, "--global-field-normalization", "normalized")
+    assert result.returncode == 0, result.stderr
+    receipt = json.loads((sandbox["reservation"] / "submission.json").read_text())
+    assert receipt["global_field_normalization"] == "normalized"
+    command = json.loads(sandbox["capture"].read_text())[0]["argv"]
+    assert command[command.index("--global-field-normalization") + 1] == "normalized"
 
 
 def test_model_comparison_reaches_controller_preparation_and_receipt(sandbox):

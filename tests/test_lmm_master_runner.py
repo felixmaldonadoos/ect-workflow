@@ -79,6 +79,7 @@ def test_complete_workflow_fits_every_task_using_frozen_code_then_finalizes(cli,
     assert prepared.all_datasets is True
     assert prepared.sex_effect == "both"
     assert prepared.field_name == "magnE_mean"
+    assert prepared.global_field_normalization == "as-is"
     assert prepared.features is None
     assert prepared.prepare_only is False
     commands = workflow.commands
@@ -88,6 +89,12 @@ def test_complete_workflow_fits_every_task_using_frozen_code_then_finalizes(cli,
         assert command[:4] == [sys.executable, "-B", "-u", str(workflow.frozen)]
         assert command[command.index("--analysis-name") + 1] == "example"
     assert [command[command.index("--task-id") + 1] for command in commands[:2]] == ["0", "1"]
+
+
+def test_global_field_normalization_option_reaches_preparation(cli, workflow):
+    assert cli.main(arguments("--global-field-normalization", "normalized", "--dry-run")) == 0
+    assert workflow.previews[0].global_field_normalization == "normalized"
+    assert not workflow.commands
 
 
 @pytest.mark.parametrize("mode", ["--dry-run", "--prepare-only"])

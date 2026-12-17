@@ -14,7 +14,7 @@ import sys
 
 import pytest
 
-from test_analysis_report import CLI, add_formula_variants, add_log_variant, read_csv, saved_runs, report_data, write_csv
+from test_analysis_report import CLI, add_formula_variants, add_log_variant, add_normalized_variant, read_csv, saved_runs, report_data, write_csv
 
 
 def build(fixture, **options):
@@ -236,4 +236,34 @@ def test_pdf_formula_variants_use_separate_labeled_regression_facets(saved_runs,
     assert sum("formula_name: baseline" in context for context in contexts) == 2
     assert sum("formula_name: adjusted" in context for context in contexts) == 2
     assert all("full_formula:" in context and "null_formula:" in context for context in contexts)
+    assert manifest["pdf"]["lmm_matrix_rows"] == 6
+
+
+def test_pdf_global_normalization_has_visible_inventory_and_separate_regression_facets(saved_runs, monkeypatch):
+    pytest.importorskip("matplotlib")
+    from simnibs_parcel_analysis import analysis_report_pdf
+
+    add_normalized_variant(saved_runs)
+    inventories, contexts = [], []
+    original_table, original_figure = analysis_report_pdf._Writer.table, analysis_report_pdf._Writer.figure
+
+    def table(writer, title, columns, values, context="", widths=None):
+        if title == "Analysis inventory":
+            inventories.extend(dict(zip(columns, row)) for row in values)
+        return original_table(writer, title, columns, values, context, widths)
+
+    def figure(writer, title, context=""):
+        if title.startswith("Regression ROI matrix"):
+            contexts.append(context)
+        return original_figure(writer, title, context)
+
+    monkeypatch.setattr(analysis_report_pdf._Writer, "table", table)
+    monkeypatch.setattr(analysis_report_pdf._Writer, "figure", figure)
+    manifest = build(saved_runs, pdf=True, pdf_terms=("E",))
+    assert {row["normed_global_field"] for row in inventories} == {False, True}
+    assert len(contexts) == 4  # Two normalization variants by two sex treatments.
+    assert sum("normed_global_field: True" in context for context in contexts) == 2
+    assert sum("normed_global_field: False" in context for context in contexts) == 2
+    assert all("normalization_column: magnE_mean_brain_mean" in context
+               for context in contexts if "normed_global_field: True" in context)
     assert manifest["pdf"]["lmm_matrix_rows"] == 6

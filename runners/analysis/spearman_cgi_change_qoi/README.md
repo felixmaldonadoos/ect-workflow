@@ -36,6 +36,7 @@ Results default to:
     spearman_<timestamp>_<job_id>/
         input_masters.tsv
         masters.tsv
+        analyses.tsv
         mni_yeo2011_mean/
         hcp_parcel_mean/
         ...
@@ -43,14 +44,40 @@ Results default to:
 ```
 
 `input_masters.tsv` is a copy of the supplied registry; `masters.tsv` records
-the validated analysis names and absolute paths actually used. Each master
+the source master names and absolute paths, once per input. `analyses.tsv`
+records every expanded analysis and its normalization mode. Each master
 also retains the generic correlation runner's source hash and numerical audits.
 
 Shared analysis settings remain at the top of `run_correlations.sh`, including
 `RESULTS_ROOT`, `FIELD_NAME`, `OUTCOME`, `VALUES`, `N_PERMUTATIONS`, `SEED`,
-`BATCH_SIZE`, and `MISSING`. Datasets are pooled and both raw/scaled features
+`BATCH_SIZE`, `MISSING`, and `GLOBAL_FIELD_NORMALIZATION`. Datasets are pooled and both raw/scaled features
 are analyzed by default. Resource directives and submission-directory log
 locations retain the script's configured behavior.
+
+## Global-field normalization
+
+`GLOBAL_FIELD_NORMALIZATION=as-is` is the default and preserves saved values
+and existing output names. Select `raw`, `normalized`, or `both` explicitly:
+
+```bash
+GLOBAL_FIELD_NORMALIZATION=both sbatch --export=ALL \
+  runners/analysis/spearman_cgi_change_qoi/run_correlations.sh "$MASTERS_TSV"
+```
+
+Explicit modes create `<analysis>_raw` and/or `<analysis>_normalized`
+directories while retaining a source-only `masters.tsv`. Every requested
+analysis receives a read-only preflight before the batch directory is created.
+The normalized branch divides each selected raw or scaled predictor by the
+same simulation's unscaled `<field_name>_brain_mean`. `VALUES=both` still
+controls stimulation scaling independently: normalized scaled values are
+`ROI * ef_sf / global_mean`. Mean, trimmean, and percentile ROIs reuse the
+same atlas-specific mean denominator.
+
+Already global-normalized sources are reused without dividing again;
+explicit `raw` or `both` requires the original unnormalized master. Invalid
+or missing divisors fail preflight. CAB-NP masters without the scalar can be
+rebuilt from saved QOI `volume_mean` without repeating extraction. Source CSVs
+are unchanged, and results/reports record `normed_global_field`.
 
 ## Missing ROI measurements
 
@@ -94,6 +121,10 @@ mri/hcp_parcel_mean_asf_5_skin_double_step_0_80_raw.nii.gz
 ```
 
 Every label receives its saved signed `rho`, including nonsignificant values.
+For expanded normalization batches, the exporter reads `analyses.tsv` and
+adds `_raw` or `_normalized` after the ROI statistic in each filename. The
+final `_raw`/`_scaled` suffix still identifies stimulation scaling. Existing
+`as-is` batch filenames are preserved.
 HCP cortex coefficients fill their saved member parcel unions. HCP outputs
 retain the HCP MNI152NLin2009cAsym grid; Yeo outputs retain FSL MNI152 geometry.
 Use the corresponding viewing background for each atlas. Add `--overwrite`

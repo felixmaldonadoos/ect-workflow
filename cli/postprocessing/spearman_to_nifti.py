@@ -17,7 +17,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
         "--run-dir", type=Path, required=True,
-        help="Saved Spearman batch directory containing input_masters.tsv and masters.tsv.",
+        help="Saved Spearman batch with input_masters.tsv, masters.tsv, and optional expanded analyses.tsv.",
     )
     parser.add_argument(
         "--dry-run", action="store_true",

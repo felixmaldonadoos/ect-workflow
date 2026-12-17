@@ -80,6 +80,8 @@ def main():
     parser.add_argument("--master-path", default=os.environ.get(
         "HCP_LMM_MASTER_PATH", "/projects/p32903/Alex2/results/hpc/hpc_20261202/clinical_20261203_033426/magnE_mean_clinical_master.csv"))
     parser.add_argument("--field-name", default="magnE_mean")
+    parser.add_argument("--global-field-normalization", choices=("as-is", "raw", "normalized"),
+                        default="as-is", help="Preserve saved values, require raw values, or normalize by the saved global field mean")
     parser.add_argument("--atlas", help="Atlas label for standalone report discovery")
     parser.add_argument("--link-function", choices=("identity", "log"), default="identity")
     parser.add_argument("--model-comparison", choices=("none", "auto"), default="none",
@@ -148,11 +150,13 @@ def main():
                        **options_by_sex[sex_effect])
 
     workflow_args = [args.analysis_name, "--master-path", str(master), "--field-name", args.field_name,
+                     "--global-field-normalization", args.global_field_normalization,
                      "--sex-effect", args.sex_effect, "--link-function", args.link_function, "--all-datasets"]
     prepare = [sys.executable, "-B", "-u", str(runner), "prepare",
                "--analysis-name", args.analysis_name,
                "--master-path", str(master),
                "--field-name", args.field_name, "--sex-effect", args.sex_effect,
+               "--global-field-normalization", args.global_field_normalization,
                "--link-function", args.link_function,
                "--all-datasets"]
     if args.atlas is not None:
@@ -210,6 +214,7 @@ def main():
         receipt = {"schema_version": 1, "status": "reserved", "analysis_name": args.analysis_name,
                    "output_root": str(run_root), "reservation_dir": str(reservation),
                    "link_function": args.link_function, "distribution_family": "gaussian",
+                   "global_field_normalization": args.global_field_normalization,
                    "atlas": args.atlas, "model_descriptors": descriptors,
                    "comparison_settings": {"method": args.model_comparison},
                    "master_path": str(master), "created_at": datetime.now(ZoneInfo("America/Chicago")).isoformat()}
@@ -247,6 +252,7 @@ def main():
 
     controller_directory = os.environ.get("HCP_LMM_CONTROLLER_DIR") if args.prepare_and_submit else None
     controller_status = {"status": "preparing", "analysis_name": args.analysis_name,
+                         "global_field_normalization": args.global_field_normalization,
                          "link_function": args.link_function, "distribution_family": "gaussian", "atlas": args.atlas,
                          "comparison_settings": {"method": args.model_comparison},
                          "output_root": str(run_root), "controller_job_id": os.environ.get("SLURM_JOB_ID")}
@@ -321,6 +327,7 @@ def main():
     receipt = {"schema_version": 1, "status": "prepared", "output_root": str(run_root),
                "analysis_name": args.analysis_name, "n_tasks": len(tasks),
                "link_function": args.link_function, "distribution_family": "gaussian",
+               "global_field_normalization": args.global_field_normalization,
                "atlas": args.atlas, "model_descriptors": descriptors,
                "comparison_settings": {"method": args.model_comparison},
                "created_at": datetime.now(ZoneInfo("America/Chicago")).isoformat(),

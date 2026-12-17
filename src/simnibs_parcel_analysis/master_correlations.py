@@ -21,13 +21,14 @@ import pandas as pd
 import scipy
 
 from .correlations import CorrelationResult, correlate_predictors
+from .field_normalization import normalize_global_field
 
 
 DEFAULT_GROUP_COLUMNS = (
-    "atlas", "roi_level", "roi_statistic", "normalization_method", "normalization_column",
+    "atlas", "roi_level", "roi_statistic", "normalization_method", "normalization_column", "normed_global_field",
     "asf", "dataset_root", "model_type_dir", "step", "threshold", "field_name",
 )
-_SPATIAL_COLUMNS = ("atlas", "roi_level", "roi_statistic", "normalization_method", "normalization_column")
+_SPATIAL_COLUMNS = ("atlas", "roi_level", "roi_statistic", "normalization_method", "normalization_column", "normed_global_field")
 _RESULT_COLUMNS = {
     "x", "y", "n", "rho", "rho_abs", "r_squared", "p_value", "p_permutation",
     "numpy_version", "scipy_version", "group_id", "value_type", "n_input",
@@ -153,7 +154,8 @@ def _feature_metadata(selections, metadata, field_name):
 
 
 def _prepare(master, *, field_name, outcome, values, features, feature_prefixes,
-             group_columns, sample_columns, all_datasets, feature_metadata, missing):
+             group_columns, sample_columns, all_datasets, feature_metadata, missing,
+             global_field_normalization="as-is"):
     if not isinstance(master, pd.DataFrame):
         raise TypeError("master must be a DataFrame.")
     _names(master.columns, "Master columns")
@@ -183,6 +185,8 @@ def _prepare(master, *, field_name, outcome, values, features, feature_prefixes,
     columns = list(dict.fromkeys(column for family in selections.values() for column in family))
     if outcome in columns:
         raise ValueError("Outcome must not be a selected feature.")
+    selected = normalize_global_field(selected, columns, field_name=field_name,
+                                      mode=global_field_normalization)
     if sample_columns is None:
         sample_columns = (["person_id", "series_num"] if {"person_id", "series_num"} <= set(selected)
                           else ["sample_id"] if "sample_id" in selected else None)
@@ -212,12 +216,14 @@ def _prepare(master, *, field_name, outcome, values, features, feature_prefixes,
         raise ValueError("Outcome/features cannot also be grouping or sample columns.")
     if "normalization_column" in selected:
         selected["normalization_column"] = selected["normalization_column"].fillna("")
-        if "normalization_method" in selected:
-            invalid = selected["normalization_method"].ne("none") & selected["normalization_column"].eq("")
+        if ({"normalization_method", "normalization_column"}.issubset(master.columns)
+                or global_field_normalization != "as-is"):
+            invalid = (~selected["normalization_method"].isin(("none", "unknown"))
+                       & selected["normalization_column"].eq(""))
             if invalid.any():
                 raise ValueError("Normalized master rows require a nonempty normalization_column.")
     for name in required | ({"dataset_root"} if pool_datasets else set()):
-        if name == "normalization_column":
+        if name in ("normalization_column", "normed_global_field"):
             continue
         invalid = selected[name].isna() | selected[name].map(lambda value: isinstance(value, str) and not value.strip())
         if invalid.any():
@@ -243,6 +249,13 @@ def _prepare(master, *, field_name, outcome, values, features, feature_prefixes,
     prepared = []
     for number, (key, frame) in enumerate(grouped, start=1):
         configuration = dict(zip(groups, key if isinstance(key, tuple) else (key,)))
+        if "normed_global_field" in configuration:
+            flag = configuration["normed_global_field"]
+            configuration["normed_global_field"] = None if pd.isna(flag) else bool(flag)
+        for name in ("source_normalization_method", "source_normalization_column"):
+            observed = frame[name].drop_duplicates().tolist()
+            if len(observed) == 1:
+                configuration[name] = observed[0]
         if pool_datasets:
             configuration["dataset_root"] = "all_datasets"
         group_id = f"group_{number:04d}"
@@ -406,6 +419,7 @@ def iter_master_correlations(
     features=None, feature_prefixes=None, group_columns=None, sample_columns=None,
     all_datasets=True, feature_metadata=None, missing="error", n_permutations=9999,
     seed=42, batch_size=256, skip_permutations=False,
+    global_field_normalization="as-is",
 ):
     """Yield tested feature families without any atlas, CSV, or filesystem access.
 
@@ -421,6 +435,7 @@ def iter_master_correlations(
         master, field_name=field_name, outcome=outcome, values=values, features=features,
         feature_prefixes=feature_prefixes, group_columns=group_columns, sample_columns=sample_columns,
         all_datasets=all_datasets, feature_metadata=feature_metadata, missing=missing,
+        global_field_normalization=global_field_normalization,
     )
     yield from _analyze(selections, prepared, samples, metadata, outcome=outcome,
                         n_permutations=n_permutations, seed=seed, batch_size=batch_size,
@@ -449,6 +464,7 @@ def run_master_correlations(
     features=None, feature_prefixes=None, group_columns=None, sample_columns=None,
     all_datasets=True, feature_metadata_path=None, missing="error", n_permutations=9999,
     seed=42, batch_size=256, skip_permutations=False, output_dir=None,
+    global_field_normalization="as-is", dry_run=False,
 ):
     """Save a fresh, auditable correlation run from any prepared wide master.
 
@@ -477,7 +493,12 @@ def run_master_correlations(
         master, field_name=field_name, outcome=outcome, values=values, features=features,
         feature_prefixes=feature_prefixes, group_columns=group_columns, sample_columns=sample_columns,
         all_datasets=all_datasets, feature_metadata=metadata, missing=missing,
+        global_field_normalization=global_field_normalization,
     )
+    if dry_run:
+        return {"source_master_path": str(source), "global_field_normalization": global_field_normalization,
+                "features": selections, "n_groups": len(prepared),
+                "configurations": [configuration for _, configuration, *_ in prepared]}
     destination = _new_output(source, output_dir)
     (destination / "audits").mkdir()
     settings = {
@@ -487,6 +508,7 @@ def run_master_correlations(
         "all_datasets": bool(all_datasets), "missing": missing,
         "n_permutations": int(n_permutations), "seed": int(seed), "batch_size": int(batch_size),
         "skip_permutations": bool(skip_permutations),
+        "global_field_normalization": global_field_normalization,
     }
     provenance = {"source_master_path": str(source), "source_master_sha256": sha256(contents).hexdigest()}
     outputs, summaries, sample_tables, dropped_tables = [], [], [], []

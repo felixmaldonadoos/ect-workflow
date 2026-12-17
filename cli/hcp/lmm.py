@@ -23,6 +23,8 @@ def parse_args(argv=None):
     prepare.add_argument("--master-path", type=Path, required=True,
                          help="Existing HCP postprocessing clinical master CSV; clinical joins are preserved")
     prepare.add_argument("--field-name", default="magnE_mean")
+    prepare.add_argument("--global-field-normalization", choices=("as-is", "raw", "normalized"),
+                         default="as-is", help="Preserve saved ROI values (default), require raw values, or divide by the saved global field mean")
     prepare.add_argument("--atlas", help="Atlas label for standalone report discovery")
     prepare.add_argument("--link-function", choices=("identity", "log"), default="identity")
     prepare.add_argument("--model-comparison", choices=("none", "auto"), default="none",

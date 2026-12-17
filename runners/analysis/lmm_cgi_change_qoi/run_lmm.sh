@@ -3,10 +3,10 @@
 #SBATCH --account=p32903
 #SBATCH --partition=short
 #SBATCH --nodes=1
-#SBATCH --ntasks=12
+#SBATCH --ntasks=1
 #SBATCH --cpus-per-task=1
 #SBATCH --mem-per-cpu=2G
-#SBATCH --time=02:00:00
+#SBATCH --time=01:30:00
 #SBATCH --output=/projects/p32903/Alex2/ect-workflow/runners/analysis/lmm_cgi_change_qoi/logs/lmm_%j.out
 #SBATCH --error=/projects/p32903/Alex2/ect-workflow/runners/analysis/lmm_cgi_change_qoi/logs/lmm_%j.err
 
@@ -21,6 +21,7 @@ FIELD_NAME="${FIELD_NAME:-magnE_mean}"
 MISSING="${MISSING:-error}"
 SEX_EFFECT="${SEX_EFFECT:-fixed}"
 LINK_FUNCTIONS="${LINK_FUNCTIONS-identity}"
+GLOBAL_FIELD_NORMALIZATION="${GLOBAL_FIELD_NORMALIZATION-as-is}"
 MODEL_COMPARISON="${MODEL_COMPARISON:-none}"
 FORMULA="${FORMULA:-}"
 NULL_FORMULA="${NULL_FORMULA:-}"
@@ -59,6 +60,11 @@ mapfile -t MASTERS <<< "$MASTER_ROWS"
 echo "Master registry: $MASTERS_TSV (${#MASTERS[@]} analyses)"
 case "$SEX_EFFECT" in fixed|random|both) ;; *) echo 'SEX_EFFECT must be fixed, random, or both.' >&2; exit 1 ;; esac
 case "$MODEL_COMPARISON" in none|auto) ;; *) echo 'MODEL_COMPARISON must be none or auto.' >&2; exit 2 ;; esac
+case "$GLOBAL_FIELD_NORMALIZATION" in
+    as-is|raw|normalized) NORMALIZATIONS=("$GLOBAL_FIELD_NORMALIZATION") ;;
+    both) NORMALIZATIONS=(raw normalized) ;;
+    *) echo 'GLOBAL_FIELD_NORMALIZATION must be as-is, raw, normalized, or both.' >&2; exit 2 ;;
+esac
 read -r -a LINKS <<< "${LINK_FUNCTIONS//$'\n'/ }"
 (( ${#LINKS[@]} > 0 )) || { echo 'LINK_FUNCTIONS must contain identity and/or log.' >&2; exit 2; }
 declare -A SEEN_LINKS=() ANALYSIS_NAMES=()
@@ -70,12 +76,15 @@ done
 ANALYSES=()
 for row in "${MASTERS[@]}"; do
     IFS=$'\t' read -r name atlas statistic master <<< "$row"
-    for link in "${LINKS[@]}"; do
+    for normalization in "${NORMALIZATIONS[@]}"; do
+      for link in "${LINKS[@]}"; do
         analysis="$name"
-        [[ "$link" == identity ]] || analysis="${name}_log"
+        [[ "$normalization" == as-is ]] || analysis="${analysis}_${normalization}"
+        [[ "$link" == identity ]] || analysis="${analysis}_log"
         [[ -z "${ANALYSIS_NAMES[$analysis]:-}" ]] || { echo "Analysis name collision: $analysis" >&2; exit 2; }
         ANALYSIS_NAMES[$analysis]=1
-        ANALYSES+=("$analysis"$'\t'"$atlas"$'\t'"$statistic"$'\t'"$master"$'\t'"$link")
+        ANALYSES+=("$analysis"$'\t'"$atlas"$'\t'"$statistic"$'\t'"$master"$'\t'"$link"$'\t'"$normalization")
+      done
     done
 done
 for prefix in '' FIXED_ RANDOM_; do
@@ -116,34 +125,36 @@ for mode in fixed random; do
         COMMON_ARGS+=("--$mode-formula" "${!formula_key}" "--$mode-null-formula" "${!null_key}")
     fi
 done
-echo "Maximum concurrent atlas/statistic/link analyses: $MAX_PARALLEL"
+echo "Maximum concurrent atlas/statistic/normalization/link analyses: $MAX_PARALLEL"
 
 # Design checks are independent of the Gaussian link. Validate each source
-# master once, under the same allocation limit, before creating batch outputs.
+# master and normalization once before creating batch outputs, using the same allocation limit.
 # Preparation validates the source and designs again before freezing its run.
 PREFLIGHT_PIDS=()
 preflight_failure=0
 for row in "${MASTERS[@]}"; do
     IFS=$'\t' read -r name atlas statistic master <<< "$row"
-    echo "Validating LMM designs for $name: $master"
+  for normalization in "${NORMALIZATIONS[@]}"; do
+    echo "Validating LMM designs for $name (normalization=$normalization): $master"
     if (( MAX_PARALLEL == 1 )); then
         "$ANALYSIS_PYTHON" -B -u "$RUNNER" \
             --master-path "$master" --analysis-name "$name" --atlas "$atlas" \
-            --link-function "${LINKS[0]}" "${COMMON_ARGS[@]}" --dry-run > /dev/null
+            --link-function "${LINKS[0]}" --global-field-normalization "$normalization" "${COMMON_ARGS[@]}" --dry-run > /dev/null
     else
         srun --exclusive --exact --nodes=1 --ntasks=1 --cpus-per-task=1 --mem=0 \
             "$ANALYSIS_PYTHON" -B -u "$RUNNER" \
             --master-path "$master" --analysis-name "$name" --atlas "$atlas" \
-            --link-function "${LINKS[0]}" "${COMMON_ARGS[@]}" --dry-run > /dev/null &
+            --link-function "${LINKS[0]}" --global-field-normalization "$normalization" "${COMMON_ARGS[@]}" --dry-run > /dev/null &
         PREFLIGHT_PIDS+=("$!")
         if (( ${#PREFLIGHT_PIDS[@]} >= MAX_PARALLEL )); then
             for pid in "${PREFLIGHT_PIDS[@]}"; do
                 wait "$pid" || preflight_failure=$?
             done
             PREFLIGHT_PIDS=()
-            (( preflight_failure == 0 )) || break
+            (( preflight_failure == 0 )) || break 2
         fi
     fi
+  done
 done
 for pid in "${PREFLIGHT_PIDS[@]}"; do
     wait "$pid" || preflight_failure=$?
@@ -159,7 +170,7 @@ RUN_DIR="$(realpath -- "$RUN_DIR")"
 export RESULTS_DIR="$RUN_DIR"
 cp -- "$MASTERS_TSV" "$RUN_DIR/input_masters.tsv"
 printf 'analysis\tatlas\troi_statistic\tmaster_path\n' > "$RUN_DIR/masters.tsv"
-printf 'analysis\tatlas\troi_statistic\tlink_function\tdistribution_family\tmaster_path\n' > "$RUN_DIR/analyses.tsv"
+printf 'analysis\tatlas\troi_statistic\tglobal_field_normalization\tlink_function\tdistribution_family\tmaster_path\n' > "$RUN_DIR/analyses.tsv"
 
 # Save the full validated registry before starting any analysis processes.
 for row in "${MASTERS[@]}"; do
@@ -167,8 +178,8 @@ for row in "${MASTERS[@]}"; do
     printf '%s\t%s\t%s\t%s\n' "$name" "$atlas" "$statistic" "$master" >> "$RUN_DIR/masters.tsv"
 done
 for row in "${ANALYSES[@]}"; do
-    IFS=$'\t' read -r name atlas statistic master link <<< "$row"
-    printf '%s\t%s\t%s\t%s\tgaussian\t%s\n' "$name" "$atlas" "$statistic" "$link" "$master" >> "$RUN_DIR/analyses.tsv"
+    IFS=$'\t' read -r name atlas statistic master link normalization <<< "$row"
+    printf '%s\t%s\t%s\t%s\t%s\tgaussian\t%s\n' "$name" "$atlas" "$statistic" "$normalization" "$link" "$master" >> "$RUN_DIR/analyses.tsv"
 done
 
 if (( MAX_PARALLEL > 1 )); then
@@ -193,19 +204,19 @@ for row in "${ANALYSES[@]}"; do
             fi
         fi
     fi
-    IFS=$'\t' read -r name atlas statistic master link <<< "$row"
-    echo "Running LMM for $name (link=$link): $master"
+    IFS=$'\t' read -r name atlas statistic master link normalization <<< "$row"
+    echo "Running LMM for $name (normalization=$normalization, link=$link): $master"
     if (( MAX_PARALLEL == 1 )); then
         "$ANALYSIS_PYTHON" -B -u "$RUNNER" \
             --master-path "$master" --analysis-name "$name" --atlas "$atlas" \
-            --link-function "$link" "${COMMON_ARGS[@]}"
+            --link-function "$link" --global-field-normalization "$normalization" "${COMMON_ARGS[@]}"
     else
         echo "Logs: $RUN_DIR/logs/$name.out and $RUN_DIR/logs/$name.err"
         # Each master owns one CPU; steps share the job's total memory allocation.
         srun --exclusive --exact --nodes=1 --ntasks=1 --cpus-per-task=1 --mem=0 \
             "$ANALYSIS_PYTHON" -B -u "$RUNNER" \
             --master-path "$master" --analysis-name "$name" --atlas "$atlas" \
-            --link-function "$link" "${COMMON_ARGS[@]}" \
+            --link-function "$link" --global-field-normalization "$normalization" "${COMMON_ARGS[@]}" \
             > "$RUN_DIR/logs/$name.out" 2> "$RUN_DIR/logs/$name.err" &
         MASTER_PIDS+=("$!")
         inflight=$((inflight + 1))

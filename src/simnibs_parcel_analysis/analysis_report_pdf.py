@@ -119,7 +119,8 @@ class _Writer:
             self.save(figure)
 
 
-FACET = ("atlas", "roi_level", "field_name", "outcome", "normalization_method", "normalization_column", "asf", "dataset_root")
+FACET = ("atlas", "roi_level", "field_name", "outcome", "normalization_method", "normalization_column",
+         "normed_global_field", "asf", "dataset_root")
 REGRESSION_FACET = (*FACET, "distribution_family", "link_function", "coefficient_scale", "formula_name", "full_formula", "null_formula")
 CONFIG = ("analysis", "roi_statistic", "model_type_dir", "step", "threshold")
 
@@ -307,11 +308,11 @@ def write_pdf(payload, path, terms=("E", "E:ef_sf")):
             *[f"Note: {warning}" for warning in summary.get("warnings", [])],
         ])
         overview = payload.get("overview", [])
-        writer.table("Analysis inventory", ["Kind", "Analysis", "Sex", "Formula", "Family/link", "Results", "Valid", "Failed", "p sig", "E:int sig", "n / people", "Prov. AIC"],
+        writer.table("Analysis inventory", ["Kind", "Analysis", "Sex", "Formula", "Family/link", "Results", "Valid", "Failed", "p sig", "E:int sig", "n / people", "Prov. AIC", "normed_global_field"],
                      [[r.get("kind"), r.get("analysis"), r.get("sex_effect_choice") or "--", r.get("formula_name") or "--", "/".join(str(r.get(key) or "--") for key in ("distribution_family", "link_function")), r.get("n_results"), r.get("n_valid"), r.get("n_failed"),
-                       r.get("n_significant"), r.get("n_interaction_significant"), f"{_format(r.get('n'))} / {_format(r.get('n_people'))}", r.get("aic_provisional_count")]
+                       r.get("n_significant"), r.get("n_interaction_significant"), f"{_format(r.get('n'))} / {_format(r.get('n_people'))}", r.get("aic_provisional_count"), r.get("normed_global_field")]
                       for r in overview], "Regression p sig refers to the E coefficient; E:int sig refers to E:ef_sf. Counts use the generation cutoff, not an HTML filter.",
-                     widths=[.6, 1.8, .5, .9, 1, .6, .6, .6, .6, .6, .9, .7])
+                     widths=[.6, 1.8, .5, .9, 1, .6, .6, .6, .6, .6, .9, .7, 1.2])
         diagnostics = Counter((r.get("atlas", ""), r.get("roi_statistic", ""), r.get("sex_effect_choice", ""), r.get("link_function", ""), r.get("distribution_family", ""), r.get("status", "unknown"), r.get("error") or "--") for r in lmm)
         writer.table("Regression fit diagnostics", ["Atlas", "Method", "Sex", "Link", "Family", "Status", "Count", "Saved diagnostic"],
                      [[*key[:6], count, key[6]] for key, count in sorted(diagnostics.items())],

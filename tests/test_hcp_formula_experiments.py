@@ -215,3 +215,54 @@ def test_main_uses_only_mocked_preflights_by_default(config, tmp_path, monkeypat
     assert result["mode"] == "dry-run" and len(calls) == 2
     assert all("--dry-run" in command for command in calls)
     assert not (tmp_path / "results").exists()
+
+
+def test_global_field_modes_inherit_override_and_expand_before_link_suffix(config):
+    config.update(global_field_normalization="normalized", link_function="log")
+    config["experiments"][1]["global_field_normalization"] = "as-is"
+    shared = plan(config, environment={})
+    assert [item["analysis_name"] for item in shared["experiments"]] == [
+        "experiment_test_first_normalized_log", "experiment_test_second"]
+    result = plan(config, environment={"GLOBAL_FIELD_NORMALIZATION": "both"})
+    assert result["n_experiments"] == 3
+    assert [item["analysis_name"] for item in result["experiments"]] == [
+        "experiment_test_first_raw_log", "experiment_test_first_normalized_log", "experiment_test_second"]
+    assert [item["global_field_normalization"] for item in result["experiments"]] == ["raw", "normalized", "as-is"]
+    for item in result["experiments"]:
+        command = item["command"]
+        assert command[command.index("--global-field-normalization") + 1] == item["global_field_normalization"]
+
+
+@pytest.mark.parametrize("where", ["shared", "experiment", "environment"])
+def test_invalid_global_field_mode_is_rejected_before_execution(config, where):
+    environment = {}
+    if where == "environment":
+        environment["GLOBAL_FIELD_NORMALIZATION"] = "unsupported"
+    else:
+        target = config if where == "shared" else config["experiments"][0]
+        target["global_field_normalization"] = "unsupported"
+    with pytest.raises(ValueError, match="global_field_normalization"):
+        plan(config, environment=environment)
+
+
+def test_global_field_expansion_detects_colliding_experiment_names(config):
+    config["experiments"][0]["global_field_normalization"] = "normalized"
+    config["experiments"][1]["name"] = "first_normalized"
+    with pytest.raises(ValueError, match="collision"):
+        plan(config, environment={})
+
+
+def test_loaded_config_retains_environment_override_of_inherited_mode(config, tmp_path):
+    config["global_field_normalization"] = "normalized"
+    config["experiments"][1]["global_field_normalization"] = "as-is"
+    source = tmp_path / "experiments.json"
+    source.write_text(json.dumps(config))
+    loaded = driver.load_experiment_config(source, environment={})
+    result = plan(loaded, environment={"GLOBAL_FIELD_NORMALIZATION": "both"})
+    assert [item["global_field_normalization"] for item in result["experiments"]] == [
+        "raw", "normalized", "as-is"]
+    loaded_with_environment = driver.load_experiment_config(
+        source, environment={"GLOBAL_FIELD_NORMALIZATION": "both"})
+    restored_shared = plan(loaded_with_environment, environment={})
+    assert [item["global_field_normalization"] for item in restored_shared["experiments"]] == [
+        "normalized", "as-is"]

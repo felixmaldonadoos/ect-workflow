@@ -46,17 +46,36 @@
 <section id="view-overview" class="view" role="tabpanel" aria-labelledby="tab-overview"></section>
 <section id="view-spearman" class="view" role="tabpanel" aria-labelledby="tab-spearman" hidden><div class="panel"><h2>Spearman correlations</h2><p class="muted">Unadjusted associations. Ordinary and permutation p-values are displayed separately. Each row is one ROI × configuration × value family.</p><div id="spearman-results"></div></div></section>
 <section id="view-lmm" class="view" role="tabpanel" aria-labelledby="tab-lmm" hidden><div class="panel"><h2>Regression results</h2><p class="muted">Select a coefficient in the filters. Failed or unavailable inference remains visible by default. Convergence alone does not establish valid coefficient inference.</p><div id="lmm-results"></div></div></section>
-<section id="view-matrix" class="view" role="tabpanel" aria-labelledby="tab-matrix" hidden><div class="panel"><h2>ROI × configuration matrix</h2><div class="toolbar"><label for="matrix-kind">Analysis<select id="matrix-kind"><option value="spearman">Spearman ρ</option><option value="lmm">Regression coefficient</option></select></label><span id="matrix-count" class="count"></span><button id="export-matrix" type="button">Export matrix CSV</button></div><p class="muted small">Choose one atlas in the filters. Colors show effect direction and magnitude within each panel. Regression links and families use separate coefficient scales; Spearman uses its own scale. Click a cell to inspect that ROI across configurations. Hover over a column heading to read its complete configuration.</p><div class="legend"><span><i class="swatch neg"></i>Negative</span><span><i class="swatch pos"></i>Positive</span><span>● Meets selected p/q cutoff</span><span><i class="swatch failed"></i>Invalid coefficient inference</span><span><i class="swatch missing"></i>Missing / excluded by filters</span></div><div id="matrix-scale" class="scale-legend"></div><div id="matrix-results"></div></div></section>
+<section id="view-matrix" class="view" role="tabpanel" aria-labelledby="tab-matrix" hidden><div class="panel"><h2>ROI × configuration matrix</h2><div class="toolbar"><label for="matrix-kind">Analysis<select id="matrix-kind"><option value="spearman">Spearman ρ</option><option value="lmm">Regression coefficient</option></select></label><span id="matrix-count" class="count"></span><button id="export-matrix" type="button">Export matrix CSV</button></div><p class="muted small">Choose one atlas in the filters. Colors show effect direction and magnitude within each panel. Regression links, families, and normalization variants use separate coefficient scales; Spearman uses its own scale. Click a cell to inspect that ROI across configurations. Hover over a column heading to read its complete configuration.</p><div class="legend"><span><i class="swatch neg"></i>Negative</span><span><i class="swatch pos"></i>Positive</span><span>● Meets selected p/q cutoff</span><span><i class="swatch failed"></i>Invalid coefficient inference</span><span><i class="swatch missing"></i>Missing / excluded by filters</span></div><div id="matrix-scale" class="scale-legend"></div><div id="matrix-results"></div></div></section>
 <section id="view-provenance" class="view" role="tabpanel" aria-labelledby="tab-provenance" hidden></section>
 </main>
 </div>
 <footer>This report reads saved aggregate outputs. It does not refit models, recalculate correlations, or change source results. Related configurations are sensitivity analyses, not independent replications.</footer>
 <dialog id="roi-dialog" aria-labelledby="roi-dialog-title"><div class="dialog-heading"><h2 id="roi-dialog-title">ROI details</h2><button id="close-details" type="button" aria-label="Close ROI details">Close</button></div><div id="roi-dialog-body" class="dialog-body"></div></dialog>
-<script id="report-data" type="application/json">__REPORT_DATA__</script>
+__REPORT_SCRIPTS__
 <script>
 (() => {
 'use strict';
-const data = JSON.parse(document.getElementById('report-data').textContent);
+function loadReportData() {
+ const metadata = JSON.parse(document.getElementById('report-data').textContent);
+ if (metadata.format !== 'report-json-lines-v1') return metadata;
+ const result = {overview:[], provenance:[], spearman:[], lmm:[]};
+ let pending = '';
+ for (const node of document.querySelectorAll('script.report-chunk')) {
+  const lines = node.textContent.split('\n');
+  node.textContent = '';
+  lines[0] = pending + lines[0];
+  pending = lines.pop();
+  for (const line of lines) {
+   const [table, record] = JSON.parse(line);
+   if (table === 'summary') result.summary = record;
+   else result[table].push(record);
+  }
+ }
+ if (pending || !result.summary) throw new Error('Incomplete embedded report data.');
+ return result;
+}
+const data = loadReportData();
 const summary = data.summary || {};
 const spearman = data.spearman || [];
 const lmm = data.lmm || [];
@@ -109,7 +128,25 @@ function accept(row,kind,ignoreSignificance=false){
 function flatLmm(row){const term=selectedTerm(row);return {...row,...term,term:$('lmm-term').value,term_available:finite(term.estimate)&&finite(term.p_value),source_table:row.source_table,source_row:row.source_row};}
 function filtered(kind){return(kind==='spearman'?spearman:lmm).filter(r=>accept(r,kind));}
 function csvEscape(v){if(v===null||v===undefined)return '';const s=typeof v==='object'?JSON.stringify(v):String(v);return /[",\r\n]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s;}
-function download(name,rows,columns){const cols=columns||unique(rows.flatMap(Object.keys));const csv='\ufeff'+cols.map(csvEscape).join(',')+'\r\n'+rows.map(r=>cols.map(k=>csvEscape(r[k])).join(',')).join('\r\n');const url=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
+function download(name,rows,columns){
+ let cols=columns;
+ if(!cols){
+  const names=new Set();
+  for(const row of rows) for(const key of Object.keys(row)) names.add(key);
+  cols=unique([...names]);
+ }
+ const parts=['\ufeff'+cols.map(csvEscape).join(',')+'\r\n'];
+ let lines=[],size=0;
+ for(let i=0;i<rows.length;i++){
+  const line=(i?'\r\n':'')+cols.map(key=>csvEscape(rows[i][key])).join(',');
+  if(lines.length && size+line.length>1024*1024){parts.push(lines.join(''));lines=[];size=0;}
+  lines.push(line);
+  size+=line.length;
+ }
+ if(lines.length)parts.push(lines.join(''));
+ const url=URL.createObjectURL(new Blob(parts,{type:'text/csv;charset=utf-8'}));
+ const a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
 function badge(text,kind){return '<span class="badge '+escape(kind||'')+'">'+escape(text)+'</span>';}
 function tableHtml(rows,columns,kind){
  const headers=columns.map(c=>'<th scope="col">'+(kind&&c.key!=='details'?'<button type="button" data-sort="'+escape(c.key)+'" data-kind="'+kind+'">'+escape(c.label)+(state.sorts[kind][0]===c.key?(state.sorts[kind][1]===1?' ↑':' ↓'):'')+'</button>':escape(c.label))+'</th>').join('');
@@ -126,7 +163,8 @@ function tableHtml(rows,columns,kind){
  }).join('')+'</tr>').join('');
  return '<div class="scroll"><table><thead><tr>'+headers+'</tr></thead><tbody>'+body+'</tbody></table></div>';
 }
-const commonColumns=[{key:'roi',label:'ROI'},{key:'roi_name',label:'Region',wrap:true},{key:'atlas',label:'Atlas'},{key:'roi_statistic',label:'ROI method'},{key:'model_type_dir',label:'Simulation'},{key:'step',label:'Step'},{key:'threshold',label:'Threshold'}];
+const normalizationColumn={key:'normed_global_field',label:'normed_global_field',type:'bool'};
+const commonColumns=[{key:'roi',label:'ROI'},{key:'roi_name',label:'Region',wrap:true},{key:'atlas',label:'Atlas'},{key:'roi_statistic',label:'ROI method'},normalizationColumn,{key:'model_type_dir',label:'Simulation'},{key:'step',label:'Step'},{key:'threshold',label:'Threshold'}];
 const spearmanColumns=[{key:'details',label:''},...commonColumns,{key:'value_type',label:'Values'},{key:'rho',label:'ρ',type:'num'},{key:'r_squared',label:'r_squared',type:'num'},{key:'p_value',label:'Ordinary p',type:'num'},{key:'p_permutation',label:'Permutation p',type:'num'},...(hasSpearmanQ?[{key:'q_value',label:'Adjusted ordinary p',type:'num'}]:[]),...(hasPermutationQ?[{key:'q_permutation',label:'Adjusted permutation p',type:'num'}]:[]),{key:'n',label:'n',type:'num'},{key:'n_people',label:'People',type:'num'},{key:'normalization_method',label:'Normalization'}];
 const lmmColumns=[{key:'details',label:''},...commonColumns,...(hasFormulaNames?[{key:'formula_name',label:'Formula'}]:[]),{key:'link_function',label:'Link'},{key:'distribution_family',label:'Family'},{key:'coefficient_scale',label:'Coefficient scale'},{key:'sex_effect_choice',label:'Sex treatment'},{key:'fit_backend',label:'Backend'},{key:'term',label:'Coefficient'},{key:'status',label:'Wald inference'},{key:'converged',label:'Converged',type:'bool'},{key:'sex_variance_boundary',label:'Sex variance boundary',type:'bool'},{key:'term_available',label:'Term available',type:'bool'},{key:'estimate',label:'Estimate',type:'num'},{key:'ci_low',label:'CI low',type:'num'},{key:'ci_high',label:'CI high',type:'num'},{key:'p_value',label:'Coefficient p',type:'num'},...(hasLmmQ?[{key:'q_value',label:'Adjusted coefficient p',type:'num'}]:[]),{key:'delta_aic_vs_null',label:'ΔAIC vs null',type:'num'},{key:'aic_eligible',label:'AIC eligible',type:'bool'},{key:'aic_provisional',label:'AIC provisional'},{key:'n',label:'n',type:'num'},{key:'n_people',label:'People',type:'num'},{key:'prediction_outside_bounds_count',label:'Means outside CGI bounds',type:'num'},{key:'error',label:'Diagnostic',wrap:true}];
 function compare(a,b,key,direction){const x=a[key],y=b[key];const xm=x===null||x===undefined||x==='',ym=y===null||y===undefined||y==='';if(xm||ym)return xm===ym?0:xm?1:-1;if(finite(x)&&finite(y))return(Number(x)-Number(y))*direction;return String(x).localeCompare(String(y),undefined,{numeric:true})*direction;}
@@ -146,12 +184,12 @@ function overviewInventory(sRows,lRows){
  for(const [kind,rows] of [['spearman',sRows],['lmm',lRows]]){
   for(const row of rows){
    const sex=kind==='lmm'?row.sex_effect_choice:'';
-   const key=JSON.stringify([kind,row.analysis,sex,row.link_function||'',row.distribution_family||'',row.fit_backend||'']);
+   const key=JSON.stringify([kind,row.analysis,sex,row.link_function||'',row.distribution_family||'',row.fit_backend||'',row.normalization_method||'',row.normalization_column||'',row.normed_global_field??null]);
    if(!groups.has(key)){
     const source=overview.find(r=>r.kind===kind&&r.analysis===row.analysis&&(r.sex_effect_choice||'')===(sex||'')&&(r.link_function||'')===(row.link_function||''))||{};
     const term=kind==='lmm'?$('lmm-term').value:'rho';
     const measure=kind==='lmm'?$('lmm-p').value:$('spearman-p').value;
-    groups.set(key,{analysis:row.analysis,kind,atlas:row.atlas,roi_statistic:row.roi_statistic,sex_effect_choice:sex,link_function:row.link_function||'',distribution_family:row.distribution_family||'',fit_backend:row.fit_backend||'',coefficient_scale:row.coefficient_scale||'',formula_name:row.formula_name||'',full_formula:row.full_formula||'',null_formula:row.null_formula||'',n_results:0,n_valid:0,n_failed:0,n_converged_without_wald:kind==='lmm'?0:null,n_not_converged:kind==='lmm'?0:null,n_convergence_unknown:kind==='lmm'?0:null,
+    groups.set(key,{analysis:row.analysis,kind,atlas:row.atlas,roi_statistic:row.roi_statistic,normalization_method:row.normalization_method,normalization_column:row.normalization_column,normed_global_field:row.normed_global_field??null,sex_effect_choice:sex,link_function:row.link_function||'',distribution_family:row.distribution_family||'',fit_backend:row.fit_backend||'',coefficient_scale:row.coefficient_scale||'',formula_name:row.formula_name||'',full_formula:row.full_formula||'',null_formula:row.null_formula||'',n_results:0,n_valid:0,n_failed:0,n_converged_without_wald:kind==='lmm'?0:null,n_not_converged:kind==='lmm'?0:null,n_convergence_unknown:kind==='lmm'?0:null,
      significance_term:term,significance_measure:measure,significance_definition:term+' using '+measure+' <= '+alpha(),
      n_significant:0,n_interaction_significant:kind==='lmm'?0:null,n_permutation_significant:kind==='spearman'?0:null,
      aic_provisional_count:0,n:row.n,n_people:row.n_people,source_master_match:source.source_master_match||'unknown',n_term_available:kind==='lmm'?0:null});
@@ -180,7 +218,7 @@ function renderOverview(){
  const validLmm=lRows.filter(r=>valid(r,'lmm')).length;
  const invalid=lRows.length-validLmm;
  const sig=sRows.filter(r=>significant(r,'spearman')).length;
- const inventoryCols=[{key:'analysis',label:'Analysis'},{key:'kind',label:'Type'},{key:'sex_effect_choice',label:'Sex treatment'},{key:'n_results',label:'Results',type:'num'},{key:'n_valid',label:'Valid',type:'num'},{key:'n_failed',label:'Failed',type:'num'},{key:'significance_term',label:'Significance term'},{key:'n_significant',label:'Selected p/q ≤ cutoff',type:'num'},{key:'n_interaction_significant',label:'E:ef_sf p ≤ cutoff',type:'num'},{key:'n_permutation_significant',label:'Permutation p ≤ cutoff',type:'num'},{key:'aic_provisional_count',label:'Provisional AIC',type:'num'},{key:'n',label:'n'},{key:'n_people',label:'People'},{key:'source_master_match',label:'Master match'},{key:'n_term_available',label:'Selected term available',type:'num'},{key:'link_function',label:'Link'},{key:'distribution_family',label:'Family'},{key:'n_converged_without_wald',label:'Converged without Wald',type:'num'},{key:'n_not_converged',label:'Not converged',type:'num'},{key:'n_convergence_unknown',label:'Convergence unknown',type:'num'},...(hasFormulaNames?[{key:'formula_name',label:'Formula'}]:[])];
+ const inventoryCols=[{key:'analysis',label:'Analysis'},{key:'kind',label:'Type'},{key:'sex_effect_choice',label:'Sex treatment'},{key:'n_results',label:'Results',type:'num'},{key:'n_valid',label:'Valid',type:'num'},{key:'n_failed',label:'Failed',type:'num'},{key:'significance_term',label:'Significance term'},{key:'n_significant',label:'Selected p/q ≤ cutoff',type:'num'},{key:'n_interaction_significant',label:'E:ef_sf p ≤ cutoff',type:'num'},{key:'n_permutation_significant',label:'Permutation p ≤ cutoff',type:'num'},{key:'aic_provisional_count',label:'Provisional AIC',type:'num'},{key:'n',label:'n'},{key:'n_people',label:'People'},{key:'source_master_match',label:'Master match'},{key:'n_term_available',label:'Selected term available',type:'num'},{key:'link_function',label:'Link'},{key:'distribution_family',label:'Family'},{key:'n_converged_without_wald',label:'Converged without Wald',type:'num'},{key:'n_not_converged',label:'Not converged',type:'num'},{key:'n_convergence_unknown',label:'Convergence unknown',type:'num'},...(hasFormulaNames?[{key:'formula_name',label:'Formula'}]:[]),normalizationColumn];
  const warn=(summary.warnings||[]).map(w=>'<div class="notice">'+escape(typeof w==='string'?w:JSON.stringify(w))+'</div>').join('');
  const unavailableCounts={converged:0,notConverged:0,unknown:0};
  inventory.forEach(row=>{unavailableCounts.converged+=row.n_converged_without_wald||0;unavailableCounts.notConverged+=row.n_not_converged||0;unavailableCounts.unknown+=row.n_convergence_unknown||0;});
@@ -199,14 +237,14 @@ function renderOverview(){
  target.innerHTML+='<div class="panel"><h2>Complete report exports</h2><p class="muted small">These saved files contain the complete run. Use “Export filtered inventory CSV” or the result-table export buttons for the current selection. HTML filters do not change saved PDFs or CSVs.</p><div class="export-links">'+fullExports.map(([path,label])=>'<a href="'+path+'" download>'+escape(label)+'</a>').join('')+'</div></div>';
  $('export-overview').onclick=()=>download('overview_filtered.csv',inventory);
 }
-const configKeys=['formula_name','full_formula','null_formula','link_function','distribution_family','fit_backend','analysis','roi_level','roi_statistic','model_type_dir','step','threshold','asf','normalization_method','normalization_column','dataset_root','field_name','outcome'];
+const configKeys=['formula_name','full_formula','null_formula','link_function','distribution_family','fit_backend','analysis','roi_level','roi_statistic','model_type_dir','step','threshold','asf','normalization_method','normalization_column','normed_global_field','dataset_root','field_name','outcome'];
 function configuration(row,kind){return JSON.stringify([...configKeys.map(k=>String(row[k]??'')),kind==='spearman'?row.value_type:row.sex_effect_choice]);}
-function configurationLabel(row,kind){return [kind==='lmm'&&row.formula_name?'formula '+row.formula_name:'',kind==='lmm'?row.distribution_family+' / '+row.link_function+' link':'',row.roi_level,row.roi_statistic,row.model_type_dir,row.step,'threshold '+row.threshold,kind==='spearman'?row.value_type:'sex '+row.sex_effect_choice,row.asf,row.normalization_method,row.normalization_column?'divisor '+row.normalization_column:'',row.field_name,row.dataset_root,row.outcome,kind==='lmm'&&row.full_formula?'full '+row.full_formula:'',kind==='lmm'&&row.null_formula?'null '+row.null_formula:''].filter(x=>x!==null&&x!==undefined&&x!=='').join(' · ');}
+function configurationLabel(row,kind){return [kind==='lmm'&&row.formula_name?'formula '+row.formula_name:'',kind==='lmm'?row.distribution_family+' / '+row.link_function+' link':'',row.roi_level,row.roi_statistic,row.model_type_dir,row.step,'threshold '+row.threshold,kind==='spearman'?row.value_type:'sex '+row.sex_effect_choice,row.asf,row.normalization_method,row.normalization_column?'divisor '+row.normalization_column:'','normed_global_field '+String(row.normed_global_field??'unknown'),row.field_name,row.dataset_root,row.outcome,kind==='lmm'&&row.full_formula?'full '+row.full_formula:'',kind==='lmm'&&row.null_formula?'null '+row.null_formula:''].filter(x=>x!==null&&x!==undefined&&x!=='').join(' · ');}
 function cellEffect(row,kind){return kind==='spearman'?num(row.rho):num(selectedTerm(row).estimate);}
 function effectColor(value,limit){const ratio=Math.min(1,Math.abs(value)/(limit||1));const a=[247,249,251],b=value<0?[74,137,183]:[194,100,59];return 'rgb('+a.map((x,i)=>Math.round(x+(b[i]-x)*ratio)).join(',')+')';}
 function coefficientScale(row){return row.link_function==='log'?'log-mean CGI change':'CGI change';}
-function regressionFacet(row){return JSON.stringify([row.distribution_family||'gaussian',row.link_function||'identity']);}
-function regressionLabel(row){return (row.distribution_family||'gaussian')+' / '+(row.link_function||'identity')+' link · '+coefficientScale(row);}
+function regressionFacet(row){return JSON.stringify([row.distribution_family||'gaussian',row.link_function||'identity',row.normalization_method||'',row.normalization_column||'',row.normed_global_field??null]);}
+function regressionLabel(row){return (row.distribution_family||'gaussian')+' / '+(row.link_function||'identity')+' link · '+coefficientScale(row)+' · '+(row.normalization_method||'unknown normalization')+(row.normalization_column?' / '+row.normalization_column:'')+' · normed_global_field '+String(row.normed_global_field??'unknown');}
 function renderMatrix(){
  const kind=$('matrix-kind').value,target=$('matrix-results');state.matrixExport=[];
  if(!$('filter-atlas').value){$('matrix-count').textContent='Select one atlas';$('matrix-scale').textContent='';target.innerHTML='<div class="notice">Select one atlas / ROI family to compare consistent ROI definitions.</div>';$('export-matrix').disabled=true;return;}
@@ -222,9 +260,9 @@ function renderMatrix(){
   const columns=[...configs.keys()].sort((a,b)=>configurationLabel(configs.get(a),kind).localeCompare(configurationLabel(configs.get(b),kind),undefined,{numeric:true}));nColumns+=columns.length;
   const effects=rows.filter(r=>valid(r,kind)).map(r=>cellEffect(r,kind)).filter(x=>x!==null),limit=kind==='spearman'?1:effects.reduce((a,b)=>Math.max(a,Math.abs(b)),0)||1;
   const label=kind==='spearman'?'Spearman ρ':regressionLabel(rows[0])+' · coefficient '+$('lmm-term').value;
-  html+='<section class="matrix-facet" data-link="'+escape(kind==='lmm'?rows[0].link_function:'')+'"><h3>'+escape(label)+'</h3><div class="scale-legend"><span class="num">'+escape(format(-limit))+'</span><span class="scale-gradient" aria-hidden="true"></span><span class="num">'+escape(format(limit))+'</span><span>0 at center · '+(kind==='lmm'?'separate scale for this family and link':'fixed correlation scale')+'</span></div>';
-  const extraKeys=['roi_level','asf','normalization_method','normalization_column','dataset_root','field_name','outcome'].filter(key=>new Set([...configs.values()].map(row=>String(row[key]??''))).size>1);
-  const shortLabel=row=>[kind==='lmm'?row.formula_name:'',row.roi_statistic,row.model_type_dir,row.step,'threshold '+row.threshold,kind==='spearman'?row.value_type:'sex '+row.sex_effect_choice,...extraKeys.map(key=>key==='normalization_column'?'divisor '+(row[key]||'unspecified'):row[key]||key+': unspecified')].filter(x=>x!==null&&x!==undefined&&x!=='').join('\n');
+  html+='<section class="matrix-facet" data-link="'+escape(kind==='lmm'?rows[0].link_function:'')+'"><h3>'+escape(label)+'</h3><div class="scale-legend"><span class="num">'+escape(format(-limit))+'</span><span class="scale-gradient" aria-hidden="true"></span><span class="num">'+escape(format(limit))+'</span><span>0 at center · '+(kind==='lmm'?'separate scale for this family, link, and normalization':'fixed correlation scale')+'</span></div>';
+  const extraKeys=['roi_level','asf','normalization_method','normalization_column','normed_global_field','dataset_root','field_name','outcome'].filter(key=>new Set([...configs.values()].map(row=>String(row[key]??''))).size>1);
+  const shortLabel=row=>[kind==='lmm'?row.formula_name:'',row.roi_statistic,row.model_type_dir,row.step,'threshold '+row.threshold,kind==='spearman'?row.value_type:'sex '+row.sex_effect_choice,...extraKeys.map(key=>key==='normalization_column'?'divisor '+(row[key]||'unspecified'):key==='normed_global_field'?'normed_global_field '+String(row[key]??'unknown'):row[key]||key+': unspecified')].filter(x=>x!==null&&x!==undefined&&x!=='').join('\n');
   html+='<div class="scroll"><table class="matrix"><thead><tr><th scope="col">ROI</th>'+columns.map(c=>'<th scope="col"><span title="'+escape(configurationLabel(configs.get(c),kind))+'">'+escape(shortLabel(configs.get(c)))+'</span></th>').join('')+'</tr></thead><tbody>';
   for(const roi of names.slice(start,start+perPage)){
    html+='<tr><td class="roi-label">'+escape(roi)+'</td>';
@@ -238,10 +276,10 @@ function renderMatrix(){
   html+='</tbody></table></div></section>';
  }
  $('matrix-count').textContent=count(names.length)+' ROIs × '+count(nColumns)+' configurations · '+count(groups.size)+' scale panels'+(kind==='lmm'?' · term '+$('lmm-term').value:'');
- $('matrix-scale').textContent=kind==='lmm'?'Each family/link panel has its own coefficient scale.':'Spearman ρ scale −1 to +1';$('export-matrix').disabled=false;
+ $('matrix-scale').textContent=kind==='lmm'?'Each family/link/normalization panel has its own coefficient scale.':'Spearman ρ scale −1 to +1';$('export-matrix').disabled=false;
  html+='<div class="pagination"><button type="button" data-matrix-page="-1" '+(!state.pages.matrix?'disabled':'')+'>Previous ROIs</button><span>Page '+(state.pages.matrix+1)+' / '+(maxPage+1)+'</span><button type="button" data-matrix-page="1" '+(state.pages.matrix===maxPage?'disabled':'')+'>Next ROIs</button></div>';
  target.innerHTML=html;target.querySelectorAll('[data-cell]').forEach(b=>b.onclick=()=>showDetails(details[Number(b.dataset.cell)],kind));target.querySelectorAll('[data-matrix-page]').forEach(b=>b.onclick=()=>{state.pages.matrix+=Number(b.dataset.matrixPage);renderMatrix();});
- state.matrixExport=selected.map(row=>({atlas:row.atlas,roi:row.roi,configuration:configurationLabel(row,kind),analysis_kind:kind,link_function:kind==='lmm'?row.link_function:'',distribution_family:kind==='lmm'?row.distribution_family:'',coefficient_scale:kind==='lmm'?row.coefficient_scale:'',fit_backend:kind==='lmm'?row.fit_backend:'',backend_version:kind==='lmm'?row.backend_version:'',estimation_convention:kind==='lmm'?row.estimation_convention:'',sex_effect_choice:kind==='lmm'?row.sex_effect_choice:'',term:kind==='lmm'?$('lmm-term').value:'rho',effect:cellEffect(row,kind),...(kind==='lmm'?{formula_name:row.formula_name||'',full_formula:row.full_formula||'',null_formula:row.null_formula||''}:{}),...(kind==='spearman'?{r_squared:num(row.r_squared)}:{}),selected_p_measure:kind==='spearman'?$('spearman-p').value:$('lmm-p').value,selected_p_value:pFor(row,kind),meets_cutoff:significant(row,kind),status:kind==='lmm'?row.status:'available',source_table:row.source_table,source_row:row.source_row}));
+ state.matrixExport=selected.map(row=>({atlas:row.atlas,roi:row.roi,normalization_method:row.normalization_method,normalization_column:row.normalization_column,normed_global_field:row.normed_global_field??null,configuration:configurationLabel(row,kind),analysis_kind:kind,link_function:kind==='lmm'?row.link_function:'',distribution_family:kind==='lmm'?row.distribution_family:'',coefficient_scale:kind==='lmm'?row.coefficient_scale:'',fit_backend:kind==='lmm'?row.fit_backend:'',backend_version:kind==='lmm'?row.backend_version:'',estimation_convention:kind==='lmm'?row.estimation_convention:'',sex_effect_choice:kind==='lmm'?row.sex_effect_choice:'',term:kind==='lmm'?$('lmm-term').value:'rho',effect:cellEffect(row,kind),...(kind==='lmm'?{formula_name:row.formula_name||'',full_formula:row.full_formula||'',null_formula:row.null_formula||''}:{}),...(kind==='spearman'?{r_squared:num(row.r_squared)}:{}),selected_p_measure:kind==='spearman'?$('spearman-p').value:$('lmm-p').value,selected_p_value:pFor(row,kind),meets_cutoff:significant(row,kind),status:kind==='lmm'?row.status:'available',source_table:row.source_table,source_row:row.source_row}));
 }
 function metadata(obj){return '<dl class="metadata">'+Object.entries(obj).filter(([,v])=>v!==null&&v!==undefined&&v!=='').map(([k,v])=>'<dt>'+escape(k)+'</dt><dd>'+escape(typeof v==='object'?JSON.stringify(v,null,2):v)+'</dd>').join('')+'</dl>';}
 function renderProvenance(){
@@ -253,7 +291,7 @@ function renderProvenance(){
 function roiRows(roi,atlas,kind){return(kind==='spearman'?spearman:lmm).filter(r=>String(r.roi)===String(roi)&&r.atlas===atlas);}
 function detailTable(rows,kind){
  const cols=kind==='spearman'?[{key:'roi_statistic',label:'Method'},{key:'model_type_dir',label:'Simulation'},{key:'step',label:'Step'},{key:'threshold',label:'Threshold'},{key:'value_type',label:'Values'},{key:'rho',label:'ρ',type:'num'},{key:'r_squared',label:'r_squared',type:'num'},{key:'p_value',label:'Ordinary p',type:'num'},{key:'p_permutation',label:'Permutation p',type:'num'},{key:'n',label:'n',type:'num'}]:[{key:'roi_statistic',label:'Method'},{key:'model_type_dir',label:'Simulation'},{key:'step',label:'Step'},{key:'threshold',label:'Threshold'},...(hasFormulaNames?[{key:'formula_name',label:'Formula'}]:[]),{key:'sex_effect_choice',label:'Sex treatment'},{key:'link_function',label:'Link'},{key:'distribution_family',label:'Family'},{key:'coefficient_scale',label:'Coefficient scale'},{key:'term',label:'Term'},{key:'status',label:'Wald inference'},{key:'converged',label:'Converged',type:'bool'},{key:'sex_variance_boundary',label:'Sex variance boundary',type:'bool'},{key:'estimate',label:'Estimate',type:'num'},{key:'ci_low',label:'CI low',type:'num'},{key:'ci_high',label:'CI high',type:'num'},{key:'p_value',label:'p',type:'num'},{key:'delta_aic_vs_null',label:'ΔAIC vs null',type:'num'},{key:'aic_provisional',label:'Provisional AIC'}];
- return tableHtml(rows,cols,null);
+ return tableHtml(rows,[normalizationColumn,...cols],null);
 }
 function forest(rows){
  const groups=new Map();for(const row of rows){const key=regressionFacet(row);if(!groups.has(key))groups.set(key,[]);groups.get(key).push(row);}

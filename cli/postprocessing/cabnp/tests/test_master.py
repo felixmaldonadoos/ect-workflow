@@ -77,6 +77,16 @@ def test_inconsistent_recorded_path_or_duplicate_simulation_is_rejected():
         append_measurements(clinical, pd.concat([qoi, qoi.iloc[:1]]), labels)
 
 
+def test_global_mean_follows_exact_simulation_and_reused_course_without_changing_rois():
+    clinical, qoi, labels = fixtures()
+    qoi["volume_mean"] = np.arange(len(qoi), dtype=float) + 10
+    clinical = pd.concat([clinical, clinical.iloc[:1].assign(person_id="another_person", series_num=2)], ignore_index=True)
+    expected = append_measurements(clinical, qoi.drop(columns="volume_mean"), labels)
+    actual = append_measurements(clinical, qoi.iloc[::-1], labels)
+    np.testing.assert_allclose(actual.magnE_mean_brain_mean, list(qoi.volume_mean) + [qoi.volume_mean.iloc[0]])
+    pd.testing.assert_frame_equal(actual.drop(columns="magnE_mean_brain_mean"), expected)
+
+
 def test_published_master_uses_existing_registry_contract(tmp_path):
     clinical, qoi = save_inputs(tmp_path)
     path = assemble_master(clinical, qoi, results_root=tmp_path / "results")
@@ -274,9 +284,12 @@ def test_missing_configuration_identity_remains_a_hard_integrity_failure():
         append_measurements(clinical, qoi, labels)
 
 
-def save_statistic_inputs(tmp_path):
+def save_statistic_inputs(tmp_path, *, include_global_mean=False):
     clinical, base_qoi = save_inputs(tmp_path)
     original = read_csv(base_qoi)
+    if include_global_mean:
+        original = original.copy()
+        original["volume_mean"] = np.arange(len(original), dtype=float) + 20
     labels = read_csv(base_qoi.parent / "roi_labels.csv")
     for number, statistic in enumerate(("mean", "trimmean_5", "percentile_95"), 1):
         destination = base_qoi.parent if statistic == "mean" else base_qoi.parent / "statistics" / statistic
@@ -385,6 +398,23 @@ def test_multi_statistic_dry_run_is_read_only(tmp_path):
     assert [plan["roi_statistic"] for plan in plans] == ["mean", "trimmean_5", "percentile_95"]
     assert all(plan["n_features"] == 358 for plan in plans)
     assert not output.exists()
+
+
+def test_all_roi_statistics_publish_same_simulation_global_mean(tmp_path):
+    clinical, qoi = save_statistic_inputs(tmp_path, include_global_mean=True)
+    paths = assemble_masters(clinical, qoi, results_root=tmp_path, output_dir=tmp_path / "published",
+                             roi_methods=("mean", "trimmean", "percentile"))
+    reference = None
+    for statistic, path in paths:
+        master = read_csv(path)
+        observed = master.set_index("simulation_id")["magnE_mean_brain_mean"]
+        if reference is None:
+            reference = observed
+        pd.testing.assert_series_equal(observed, reference)
+        assert master.normalization_method.eq("none").all()
+        manifest = json.loads((path.parent / "manifest.json").read_text())
+        assert manifest["global_field"]["source_column"] == "volume_mean"
+        assert manifest["roi_statistic"] == statistic
 
 
 def test_all_requested_extractions_are_validated_before_creating_output(tmp_path):

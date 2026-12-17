@@ -33,6 +33,8 @@ MASTERS_TSV and FORMULA_CONFIG can also be exported instead of passing paths.
 Default config: resources/config/hcp_lmm_formula_experiments.json.
 JSON experiment sex_effect and link_function override shared environment settings.
 LINK_FUNCTIONS="identity log" selects both links for experiments without a link override.
+GLOBAL_FIELD_NORMALIZATION=as-is|raw|normalized|both defaults to as-is.
+Normalization precedence: experiment JSON, environment, shared JSON, as-is.
 --dry-run validates the batch and prints its plan without files, fits, or jobs.
 --prepare-only exports designs using the existing CLI without fitting any models.
 Use --ntasks to bound concurrent master/formula/link analyses in one Slurm job.
